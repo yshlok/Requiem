@@ -1,0 +1,461 @@
+mod binaries;
+mod downloader;
+mod media_tools;
+mod models;
+mod separator;
+mod settings;
+mod studio_tools;
+mod svfi;
+
+use models::{
+    AnalyzerRequest, AppSettings, AutoCutRequest, BgRemoverRequest, CaptionsRequest, ClipRequest,
+    ConvertRequest, DownloadRequest, EngineStatus, JobEvent, MediaInspectResult, MediaProbeResult,
+    QueueJob, SeparationRequest, SvfiRequest, VoiceProfile, VoiceStudioRequest,
+};
+use once_cell::sync::Lazy;
+use std::collections::HashMap;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::sync::Mutex;
+use tauri::{window::ProgressBarState, AppHandle, Emitter, Manager, Window};
+use tauri_plugin_dialog::DialogExt;
+
+static ACTIVE_PROGRESS: Lazy<Mutex<HashMap<String, f64>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static SETTINGS_STATE: Lazy<Mutex<AppSettings>> =
+    Lazy::new(|| Mutex::new(settings::load_settings()));
+
+fn emit_job(app: &AppHandle, ev: JobEvent) {
+    if let Some(win) = app.get_webview_window("main") {
+        {
+            let mut map = ACTIVE_PROGRESS.lock().unwrap();
+            if ev.status == "running" {
+                if let Some(p) = ev.progress {
+                    map.insert(ev.id.clone(), p / 100.0);
+                }
+            } else {
+                map.remove(&ev.id);
+            }
+            let bar_state = if map.is_empty() {
+                ProgressBarState {
+                    status: Some(tauri::window::ProgressBarStatus::None),
+                    progress: None,
+                }
+            } else {
+                let avg = map.values().sum::<f64>() / (map.len() as f64);
+                ProgressBarState {
+                    status: Some(tauri::window::ProgressBarStatus::Normal),
+                    progress: Some((avg * 100.0).clamp(1.0, 100.0) as u64),
+                }
+            };
+            let _ = win.set_progress_bar(bar_state);
+        }
+    }
+    let _ = app.emit("jobs:event", ev);
+}
+
+#[tauri::command]
+fn win_minimize(window: Window) {
+    let _ = window.minimize();
+}
+
+#[tauri::command]
+fn win_toggle_maximize(window: Window) -> bool {
+    if window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+        false
+    } else {
+        let _ = window.maximize();
+        true
+    }
+}
+
+#[tauri::command]
+fn win_close(window: Window) {
+    let _ = window.close();
+}
+
+#[tauri::command]
+fn win_is_maximized(window: Window) -> bool {
+    window.is_maximized().unwrap_or(false)
+}
+
+#[tauri::command]
+fn get_settings() -> AppSettings {
+    SETTINGS_STATE.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn save_settings_cmd(next: AppSettings) -> AppSettings {
+    let saved = settings::save_settings(next);
+    *SETTINGS_STATE.lock().unwrap() = saved.clone();
+    saved
+}
+
+#[tauri::command]
+fn get_history() -> Vec<QueueJob> {
+    settings::load_history()
+}
+
+#[tauri::command]
+fn save_history_cmd(jobs: Vec<QueueJob>) {
+    settings::save_history(jobs);
+}
+
+#[tauri::command]
+async fn get_engine_status_cmd() -> EngineStatus {
+    binaries::get_engine_status().await
+}
+
+#[tauri::command]
+async fn update_ytdlp_cmd() -> serde_json::Value {
+    let bins = binaries::resolve_binaries().await;
+    let Some(yt_dlp) = bins.yt_dlp else {
+        return serde_json::json!({ "ok": false, "output": "yt-dlp binary not found." });
+    };
+    let out = tokio::process::Command::new(yt_dlp)
+        .arg("-U")
+        .creation_flags(binaries::CREATE_NO_WINDOW)
+        .output()
+        .await;
+    match out {
+        Ok(o) => {
+            let txt = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+            .trim()
+            .to_string();
+            serde_json::json!({ "ok": o.status.success(), "output": txt })
+        }
+        Err(e) => serde_json::json!({ "ok": false, "output": e.to_string() }),
+    }
+}
+
+#[tauri::command]
+async fn inspect_url_cmd(url: String, cookie_browser: String) -> Result<MediaInspectResult, String> {
+    downloader::inspect_media_url(url, cookie_browser).await
+}
+
+#[tauri::command]
+async fn probe_file_cmd(file_path: String) -> Result<MediaProbeResult, String> {
+    binaries::probe_media_file(file_path).await
+}
+
+#[tauri::command]
+async fn read_media_bytes_cmd(file_path: String) -> Result<Vec<u8>, String> {
+    tokio::fs::read(&file_path).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn read_text_file_cmd(file_path: String) -> Result<String, String> {
+    tokio::fs::read_to_string(&file_path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn write_text_file_cmd(file_path: String, content: String) -> Result<(), String> {
+    tokio::fs::write(&file_path, content)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_clipboard_text_cmd() -> String {
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+        .creation_flags(binaries::CREATE_NO_WINDOW)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+#[tauri::command]
+async fn pick_directory_cmd(app: AppHandle, default_path: Option<String>) -> Option<String> {
+    let mut builder = app.dialog().file();
+    if let Some(dp) = default_path {
+        let p = Path::new(&dp);
+        if p.exists() {
+            builder = builder.set_directory(p);
+        }
+    }
+    builder
+        .blocking_pick_folder()
+        .map(|p| p.to_string())
+}
+
+#[tauri::command]
+async fn pick_media_file_cmd(app: AppHandle) -> Option<String> {
+    app.dialog()
+        .file()
+        .add_filter(
+            "Audio, Video & Image",
+            &[
+                "mp3", "wav", "flac", "m4a", "ogg", "aac", "mp4", "mkv", "mov", "avi", "webm",
+                "m4v", "png", "jpg", "jpeg", "webp",
+            ],
+        )
+        .blocking_pick_file()
+        .map(|p| p.to_string())
+}
+
+#[tauri::command]
+fn open_folder_cmd(target_path: String) {
+    if target_path.is_empty() {
+        return;
+    }
+    let _ = std::process::Command::new("explorer")
+        .arg(&target_path)
+        .creation_flags(binaries::CREATE_NO_WINDOW)
+        .spawn();
+}
+
+#[tauri::command]
+fn reveal_file_cmd(file_path: String) {
+    if file_path.is_empty() {
+        return;
+    }
+    let p = Path::new(&file_path);
+    if p.exists() {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", file_path))
+            .creation_flags(binaries::CREATE_NO_WINDOW)
+            .spawn();
+    } else if let Some(parent) = p.parent() {
+        open_folder_cmd(parent.to_string_lossy().to_string());
+    }
+}
+
+#[tauri::command]
+fn start_download_cmd(app: AppHandle, req: DownloadRequest) {
+    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    tokio::spawn(async move {
+        let app_clone = app.clone();
+        downloader::run_download_job(req, cfg.clone(), move |ev| {
+            let open_dir = ev.output_dir.clone();
+            let completed = ev.status == "completed";
+            emit_job(&app_clone, ev);
+            if completed && cfg.open_folder_on_finish {
+                if let Some(d) = open_dir {
+                    open_folder_cmd(d);
+                }
+            }
+        })
+        .await;
+    });
+}
+
+#[tauri::command]
+async fn cancel_download_cmd(id: String) -> bool {
+    downloader::cancel_download_job(&id).await
+}
+
+#[tauri::command]
+fn start_separation_cmd(app: AppHandle, req: SeparationRequest) {
+    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    tokio::spawn(async move {
+        let app_clone = app.clone();
+        separator::run_separation_job(req, cfg, move |ev| {
+            emit_job(&app_clone, ev);
+        })
+        .await;
+    });
+}
+
+#[tauri::command]
+async fn cancel_separation_cmd(id: String) -> bool {
+    separator::cancel_separation_job(&id).await
+}
+
+#[tauri::command]
+fn start_convert_cmd(app: AppHandle, req: ConvertRequest) {
+    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    tokio::spawn(async move {
+        let app_clone = app.clone();
+        media_tools::run_convert_job(req, cfg, move |ev| {
+            emit_job(&app_clone, ev);
+        })
+        .await;
+    });
+}
+
+#[tauri::command]
+fn start_clip_cmd(app: AppHandle, req: ClipRequest) {
+    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    tokio::spawn(async move {
+        let app_clone = app.clone();
+        media_tools::run_clip_job(req, cfg, move |ev| {
+            emit_job(&app_clone, ev);
+        })
+        .await;
+    });
+}
+
+#[tauri::command]
+async fn cancel_ffmpeg_cmd(id: String) -> bool {
+    media_tools::cancel_ffmpeg_job(&id).await
+}
+
+#[tauri::command]
+fn start_voice_cmd(app: AppHandle, req: VoiceStudioRequest) {
+    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    tokio::spawn(async move {
+        let app_clone = app.clone();
+        studio_tools::run_voice_job(req, cfg, move |ev| {
+            emit_job(&app_clone, ev);
+        })
+        .await;
+    });
+}
+
+#[tauri::command]
+fn start_captions_cmd(app: AppHandle, req: CaptionsRequest) {
+    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    tokio::spawn(async move {
+        let app_clone = app.clone();
+        studio_tools::run_captions_job(req, cfg, move |ev| {
+            emit_job(&app_clone, ev);
+        })
+        .await;
+    });
+}
+
+#[tauri::command]
+fn start_analyze_cmd(app: AppHandle, req: AnalyzerRequest) {
+    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    tokio::spawn(async move {
+        let app_clone = app.clone();
+        studio_tools::run_analyze_job(req, cfg, move |ev| {
+            emit_job(&app_clone, ev);
+        })
+        .await;
+    });
+}
+
+#[tauri::command]
+fn start_bgremove_cmd(app: AppHandle, req: BgRemoverRequest) {
+    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    tokio::spawn(async move {
+        let app_clone = app.clone();
+        studio_tools::run_bgremove_job(req, cfg, move |ev| {
+            emit_job(&app_clone, ev);
+        })
+        .await;
+    });
+}
+
+#[tauri::command]
+fn start_autocut_cmd(app: AppHandle, req: AutoCutRequest) {
+    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    tokio::spawn(async move {
+        let app_clone = app.clone();
+        studio_tools::run_autocut_job(req, cfg, move |ev| {
+            emit_job(&app_clone, ev);
+        })
+        .await;
+    });
+}
+
+#[tauri::command]
+async fn cancel_studio_cmd(id: String) -> bool {
+    studio_tools::cancel_studio_job(&id).await
+}
+
+#[tauri::command]
+fn start_svfi_cmd(app: AppHandle, req: SvfiRequest) {
+    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    tokio::spawn(async move {
+        let app_clone = app.clone();
+        svfi::run_svfi_job(req, cfg, move |ev| {
+            emit_job(&app_clone, ev);
+        })
+        .await;
+    });
+}
+
+#[tauri::command]
+async fn cancel_svfi_cmd(id: String) -> bool {
+    svfi::cancel_svfi_job(&id).await
+}
+
+#[tauri::command]
+fn list_voice_profiles_cmd() -> Vec<VoiceProfile> {
+    studio_tools::list_voice_profiles()
+}
+
+#[tauri::command]
+fn delete_voice_profile_cmd(id: String) -> bool {
+    studio_tools::delete_voice_profile(&id)
+}
+
+#[tauri::command]
+fn list_videos_in_folder_cmd(dir_path: String) -> Vec<String> {
+    let mut out = Vec::new();
+    let exts = ["mp4", "mov", "mkv", "avi", "webm", "m4v", "flv", "ts"];
+    if let Ok(rd) = std::fs::read_dir(&dir_path) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+                    if exts.contains(&ext.to_lowercase().as_str()) {
+                        out.push(p.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            win_minimize,
+            win_toggle_maximize,
+            win_close,
+            win_is_maximized,
+            get_settings,
+            save_settings_cmd,
+            get_history,
+            save_history_cmd,
+            get_engine_status_cmd,
+            update_ytdlp_cmd,
+            inspect_url_cmd,
+            probe_file_cmd,
+            read_media_bytes_cmd,
+            read_text_file_cmd,
+            write_text_file_cmd,
+            get_clipboard_text_cmd,
+            pick_directory_cmd,
+            pick_media_file_cmd,
+            open_folder_cmd,
+            reveal_file_cmd,
+            start_download_cmd,
+            cancel_download_cmd,
+            start_separation_cmd,
+            cancel_separation_cmd,
+            start_convert_cmd,
+            start_clip_cmd,
+            cancel_ffmpeg_cmd,
+            start_voice_cmd,
+            start_captions_cmd,
+            start_analyze_cmd,
+            start_bgremove_cmd,
+            start_autocut_cmd,
+            cancel_studio_cmd,
+            start_svfi_cmd,
+            cancel_svfi_cmd,
+            list_voice_profiles_cmd,
+            delete_voice_profile_cmd,
+            list_videos_in_folder_cmd
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Requiem");
+}

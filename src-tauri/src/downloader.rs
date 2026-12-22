@@ -1,0 +1,690 @@
+use crate::binaries::{resolve_binaries, CREATE_NO_WINDOW};
+use crate::models::{AppSettings, DownloadRequest, JobEvent, MediaInspectResult};
+use once_cell::sync::Lazy;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Mutex;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+
+static ACTIVE_DOWNLOADS: Lazy<Mutex<HashMap<String, u32>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn format_duration(sec: Option<f64>) -> String {
+    let Some(s) = sec else {
+        return "--:--".into();
+    };
+    if !s.is_finite() || s <= 0.0 {
+        return "--:--".into();
+    }
+    let total = s.round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let r = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{r:02}")
+    } else {
+        format!("{m:02}:{r:02}")
+    }
+}
+
+fn format_bytes_human(bytes: f64) -> String {
+    if !bytes.is_finite() || bytes <= 0.0 {
+        return String::new();
+    }
+    if bytes < 1024.0 * 1024.0 {
+        format!("{:.0} KB", bytes / 1024.0)
+    } else if bytes < 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} MB", bytes / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn format_speed_human(bps: f64) -> String {
+    if !bps.is_finite() || bps <= 0.0 {
+        return String::new();
+    }
+    if bps < 1024.0 * 1024.0 {
+        format!("{:.0} KB/s", bps / 1024.0)
+    } else {
+        format!("{:.1} MB/s", bps / (1024.0 * 1024.0))
+    }
+}
+
+fn height_cap(quality: &str) -> Option<u32> {
+    match quality {
+        "2160" => Some(2160),
+        "1440" => Some(1440),
+        "1080" => Some(1080),
+        "720" => Some(720),
+        _ => None,
+    }
+}
+
+pub fn is_audio_request(quality: &str, format: &str) -> bool {
+    quality == "audio" || matches!(format, "wav" | "flac" | "mp3" | "m4a")
+}
+
+pub async fn inspect_media_url(
+    raw_url: String,
+    cookie_browser: String,
+) -> Result<MediaInspectResult, String> {
+    let url = raw_url.trim().to_string();
+    if url.is_empty() {
+        return Err("Please paste a valid media URL.".into());
+    }
+
+    let bins = resolve_binaries().await;
+    let yt_dlp = bins
+        .yt_dlp
+        .ok_or_else(|| "yt-dlp binary not found. Check Engine Diagnostics in Settings.".to_string())?;
+
+    let mut cmd = Command::new(yt_dlp);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args([
+        "--dump-single-json",
+        "--no-warnings",
+        "--skip-download",
+        "--no-playlist",
+        "--no-check-certificates",
+    ]);
+
+    if let Some(node_path) = &bins.node {
+        cmd.args(["--js-runtimes", &format!("node:{}", node_path.to_string_lossy())]);
+    }
+    if !cookie_browser.is_empty() && cookie_browser != "none" {
+        cmd.args(["--cookies-from-browser", &cookie_browser]);
+    }
+    cmd.arg(&url);
+
+    let out = cmd.output().await.map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Failed to inspect media URL.".into()
+        } else {
+            err
+        });
+    }
+
+    let info: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    let is_playlist = info["_type"].as_str() == Some("playlist") || info["entries"].is_array();
+    let duration = info["duration"].as_f64();
+
+    let vcodec = info["vcodec"]
+        .as_str()
+        .filter(|s| *s != "none")
+        .map(str::to_string);
+    let acodec = info["acodec"]
+        .as_str()
+        .filter(|s| *s != "none")
+        .map(str::to_string);
+
+    Ok(MediaInspectResult {
+        url,
+        title: info["title"].as_str().unwrap_or("Untitled Media").to_string(),
+        uploader: info["uploader"]
+            .as_str()
+            .or_else(|| info["channel"].as_str())
+            .or_else(|| info["uploader_id"].as_str())
+            .unwrap_or("Unknown Creator")
+            .to_string(),
+        extractor: info["extractor_key"]
+            .as_str()
+            .or_else(|| info["extractor"].as_str())
+            .unwrap_or("Universal")
+            .to_string(),
+        duration,
+        duration_text: format_duration(duration),
+        thumbnail: info["thumbnail"].as_str().map(str::to_string),
+        width: info["width"].as_u64().map(|n| n as u32),
+        height: info["height"].as_u64().map(|n| n as u32),
+        fps: info["fps"].as_f64(),
+        vcodec,
+        acodec,
+        filesize_approx: info["filesize_approx"]
+            .as_u64()
+            .or_else(|| info["filesize"].as_u64()),
+        is_playlist,
+        playlist_count: info["playlist_count"]
+            .as_u64()
+            .map(|n| n as u32)
+            .or_else(|| info["entries"].as_array().map(|a| a.len() as u32)),
+    })
+}
+
+pub async fn run_download_job<F>(req: DownloadRequest, settings: AppSettings, emit: F)
+where
+    F: Fn(JobEvent) + Send + Sync + 'static,
+{
+    let bins = resolve_binaries().await;
+    let Some(yt_dlp) = bins.yt_dlp else {
+        emit(JobEvent {
+            id: req.id,
+            kind: "download".into(),
+            status: "failed".into(),
+            progress: None,
+            stage: Some("Failed".into()),
+            speed: None,
+            eta: None,
+            size_text: None,
+            output_path: None,
+            output_dir: None,
+            vocals_path: None,
+            instrumental_path: None,
+            extra_json: None,
+            error: Some("yt-dlp binary is missing.".into()),
+            log_line: None,
+        });
+        return;
+    };
+
+    let audio_mode = is_audio_request(&req.quality, &req.format);
+    let out_dir = req.output_dir.clone().unwrap_or_else(|| {
+        if audio_mode {
+            settings.audio_download_dir.clone()
+        } else {
+            settings.video_download_dir.clone()
+        }
+    });
+    let _ = std::fs::create_dir_all(&out_dir);
+
+    let mut args: Vec<String> = vec![
+        "--newline".into(),
+        "--no-colors".into(),
+        "--no-check-certificates".into(),
+        "--no-playlist".into(),
+        "--concurrent-fragments".into(),
+        "8".into(),
+        "--http-chunk-size".into(),
+        "10M".into(),
+        "--retries".into(),
+        "3".into(),
+        "--fragment-retries".into(),
+        "3".into(),
+        "--windows-filenames".into(),
+        "--restrict-filenames".into(),
+        "--embed-metadata".into(),
+        "--progress-template".into(),
+        "download:[RQ_PROG]%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s|%(progress.speed)s|%(progress.eta)s".into(),
+        "--print".into(),
+        "after_move:[RQ_DONE]%(filepath)s".into(),
+        "-o".into(),
+        Path::new(&out_dir)
+            .join("%(title).120B [%(id)s].%(ext)s")
+            .to_string_lossy()
+            .to_string(),
+    ];
+
+    if let Some(node_path) = &bins.node {
+        args.push("--js-runtimes".into());
+        args.push(format!("node:{}", node_path.to_string_lossy()));
+    }
+
+    if let Some(ff) = &bins.ffmpeg {
+        if let Some(parent) = ff.parent() {
+            args.push("--ffmpeg-location".into());
+            args.push(parent.to_string_lossy().to_string());
+        }
+    }
+
+    if !settings.cookie_browser.is_empty() && settings.cookie_browser != "none" {
+        args.push("--cookies-from-browser".into());
+        args.push(settings.cookie_browser.clone());
+    }
+
+    let has_dual_streams: bool;
+    if audio_mode {
+        has_dual_streams = false;
+        let audio_fmt = if matches!(req.format.as_str(), "wav" | "flac" | "mp3" | "m4a") {
+            req.format.as_str()
+        } else {
+            "wav"
+        };
+        args.extend([
+            "-f".into(),
+            "bestaudio/best".into(),
+            "-x".into(),
+            "--audio-format".into(),
+            audio_fmt.into(),
+            "--audio-quality".into(),
+            "0".into(),
+        ]);
+        if audio_fmt == "mp3" {
+            args.extend([
+                "--postprocessor-args".into(),
+                "ExtractAudio+ffmpeg:-b:a 320k".into(),
+            ]);
+        } else if audio_fmt == "m4a" {
+            args.extend([
+                "--postprocessor-args".into(),
+                "ExtractAudio+ffmpeg:-c:a aac -b:a 320k".into(),
+            ]);
+        }
+    } else {
+        has_dual_streams = true;
+        let cap = height_cap(&req.quality);
+        let h_filter = cap.map(|h| format!("[height<={h}]")).unwrap_or_default();
+        let sort_str = cap
+            .map(|h| format!("res:{h},fps"))
+            .unwrap_or_else(|| "res,fps".into());
+
+        match req.format.as_str() {
+            "mp4" => {
+                args.extend([
+                    "-f".into(),
+                    format!("bestvideo{h_filter}+bestaudio/best{h_filter}"),
+                    "-S".into(),
+                    sort_str,
+                    "--merge-output-format".into(),
+                    "mp4".into(),
+                    "--postprocessor-args".into(),
+                    "Merger+ffmpeg:-c:v copy -c:a aac -b:a 320k -movflags +faststart".into(),
+                ]);
+            }
+            "mov" => {
+                args.extend([
+                    "-f".into(),
+                    format!("bestvideo{h_filter}+bestaudio/best{h_filter}"),
+                    "-S".into(),
+                    format!("{sort_str},vcodec:h264,acodec:aac"),
+                    "--merge-output-format".into(),
+                    "mov".into(),
+                    "--postprocessor-args".into(),
+                    "Merger+ffmpeg:-c:v copy -c:a aac -b:a 320k -movflags +faststart".into(),
+                ]);
+            }
+            other => {
+                args.extend([
+                    "-f".into(),
+                    format!("bestvideo{h_filter}+bestaudio/best{h_filter}"),
+                    "-S".into(),
+                    sort_str,
+                    "--merge-output-format".into(),
+                    other.into(),
+                ]);
+            }
+        }
+    }
+
+    if req.clip_trim && (!req.trim_start.trim().is_empty() || !req.trim_end.trim().is_empty()) {
+        let s = if req.trim_start.trim().is_empty() {
+            "0"
+        } else {
+            req.trim_start.trim()
+        };
+        let e = if req.trim_end.trim().is_empty() {
+            "inf"
+        } else {
+            req.trim_end.trim()
+        };
+        args.extend([
+            "--download-sections".into(),
+            format!("*{s}-{e}"),
+            "--force-keyframes-at-cuts".into(),
+        ]);
+    }
+
+    args.push(req.url.trim().to_string());
+
+    emit(JobEvent {
+        id: req.id.clone(),
+        kind: "download".into(),
+        status: "running".into(),
+        progress: Some(1.0),
+        stage: Some("Connecting to source".into()),
+        speed: None,
+        eta: None,
+        size_text: None,
+        output_path: None,
+        output_dir: Some(out_dir.clone()),
+        vocals_path: None,
+        instrumental_path: None,
+            extra_json: None,
+        error: None,
+        log_line: Some(format!("$ yt-dlp {}", req.url.trim())),
+    });
+
+    let mut cmd = Command::new(yt_dlp);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(&args);
+    cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let Ok(mut child) = cmd.spawn() else {
+        emit(JobEvent {
+            id: req.id,
+            kind: "download".into(),
+            status: "failed".into(),
+            progress: None,
+            stage: Some("Failed".into()),
+            speed: None,
+            eta: None,
+            size_text: None,
+            output_path: None,
+            output_dir: None,
+            vocals_path: None,
+            instrumental_path: None,
+            extra_json: None,
+            error: Some("Failed to spawn yt-dlp process.".into()),
+            log_line: None,
+        });
+        return;
+    };
+
+    if let Some(pid) = child.id() {
+        ACTIVE_DOWNLOADS.lock().unwrap().insert(req.id.clone(), pid);
+    }
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
+
+    if let Some(out) = stdout {
+        let tx_out = tx.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(out).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let _ = tx_out.send((line, false));
+            }
+        });
+    }
+    if let Some(err) = stderr {
+        let tx_err = tx.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(err).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let _ = tx_err.send((line, true));
+            }
+        });
+    }
+    drop(tx);
+
+    let mut final_output_path: Option<String> = None;
+    let mut last_error_line = String::new();
+    let mut stream_count: u32 = 0;
+    let mut max_progress: f64 = 1.0;
+
+    while let Some((raw, is_err)) = rx.recv().await {
+        let line = raw.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("[RQ_PROG]") {
+            let parts: Vec<&str> = rest.split('|').collect();
+            let downloaded = parts.first().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let total = parts.get(1).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let total_est = parts.get(2).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let frag_idx = parts.get(3).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let frag_cnt = parts.get(4).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let speed_bps = parts.get(5).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let eta_sec = parts.get(6).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+
+            let denom = if total > 0.0 {
+                total
+            } else if total_est > 0.0 {
+                total_est
+            } else {
+                0.0
+            };
+
+            let ratio = if denom > 0.0 {
+                (downloaded / denom).clamp(0.0, 1.0)
+            } else if frag_cnt > 0.0 {
+                (frag_idx / frag_cnt).clamp(0.0, 1.0)
+            } else {
+                ((max_progress - 6.0) / 80.0 + 0.03).clamp(0.0, 0.95)
+            };
+
+            let (mapped_pct, stage_label) = if audio_mode || !has_dual_streams {
+                (6.0 + ratio * 86.0, if audio_mode { "Downloading audio" } else { "Downloading video" })
+            } else if stream_count <= 1 {
+                (6.0 + ratio * 74.0, "Downloading video")
+            } else {
+                (80.0 + ratio * 14.0, "Downloading audio")
+            };
+
+            max_progress = max_progress.max(mapped_pct).min(99.0);
+            let speed_txt = {
+                let s = format_speed_human(speed_bps);
+                if s.is_empty() { None } else { Some(s) }
+            };
+            let eta_txt = if eta_sec > 0.0 {
+                Some(format_duration(Some(eta_sec)))
+            } else {
+                None
+            };
+            let size_txt = if denom > 0.0 && downloaded > 0.0 {
+                Some(format!(
+                    "{} / {}",
+                    format_bytes_human(downloaded),
+                    format_bytes_human(denom)
+                ))
+            } else if downloaded > 0.0 {
+                Some(format_bytes_human(downloaded))
+            } else {
+                None
+            };
+
+            emit(JobEvent {
+                id: req.id.clone(),
+                kind: "download".into(),
+                status: "running".into(),
+                progress: Some(max_progress),
+                stage: Some(stage_label.into()),
+                speed: speed_txt,
+                eta: eta_txt,
+                size_text: size_txt,
+                output_path: None,
+                output_dir: None,
+                vocals_path: None,
+                instrumental_path: None,
+            extra_json: None,
+                error: None,
+                log_line: None,
+            });
+            continue;
+        }
+
+        if let Some(done_path) = line.strip_prefix("[RQ_DONE]") {
+            final_output_path = Some(done_path.trim().to_string());
+            continue;
+        }
+
+        if line.starts_with("[download] Destination:") {
+            stream_count += 1;
+            let (pct, stg) = if stream_count <= 1 {
+                (6.0, if audio_mode { "Downloading audio" } else { "Downloading video" })
+            } else {
+                (80.0, "Downloading audio")
+            };
+            max_progress = max_progress.max(pct);
+            emit(JobEvent {
+                id: req.id.clone(),
+                kind: "download".into(),
+                status: "running".into(),
+                progress: Some(max_progress),
+                stage: Some(stg.into()),
+                speed: None,
+                eta: None,
+                size_text: None,
+                output_path: None,
+                output_dir: None,
+                vocals_path: None,
+                instrumental_path: None,
+            extra_json: None,
+                error: None,
+                log_line: Some(line),
+            });
+            continue;
+        }
+
+        if line.contains("[Merger]")
+            || line.contains("[VideoRemuxer]")
+            || line.contains("[ExtractAudio]")
+        {
+            max_progress = max_progress.max(95.0);
+            emit(JobEvent {
+                id: req.id.clone(),
+                kind: "download".into(),
+                status: "running".into(),
+                progress: Some(max_progress),
+                stage: Some("Encoding & muxing".into()),
+                speed: None,
+                eta: None,
+                size_text: None,
+                output_path: None,
+                output_dir: None,
+                vocals_path: None,
+                instrumental_path: None,
+            extra_json: None,
+                error: None,
+                log_line: Some(line),
+            });
+            continue;
+        }
+
+        let mut bump: Option<(f64, &str)> = None;
+        if line.contains("Solving JS challenges") || line.contains("Downloading player") {
+            bump = Some((3.0, "Solving stream cipher"));
+        } else if line.contains("Downloading webpage") || line.contains("API JSON") {
+            bump = Some((2.0, "Fetching stream info"));
+        } else if line.contains("Downloading m3u8") || line.starts_with("[info]") {
+            bump = Some((5.0, "Selecting highest quality"));
+        }
+
+        if is_err || line.starts_with("ERROR:") {
+            last_error_line = line.trim_start_matches("ERROR:").trim().to_string();
+        }
+
+        if let Some((pct, stg)) = bump {
+            max_progress = max_progress.max(pct);
+            emit(JobEvent {
+                id: req.id.clone(),
+                kind: "download".into(),
+                status: "running".into(),
+                progress: Some(max_progress),
+                stage: Some(stg.into()),
+                speed: None,
+                eta: None,
+                size_text: None,
+                output_path: None,
+                output_dir: None,
+                vocals_path: None,
+                instrumental_path: None,
+            extra_json: None,
+                error: None,
+                log_line: Some(line),
+            });
+        } else {
+            emit(JobEvent {
+                id: req.id.clone(),
+                kind: "download".into(),
+                status: "running".into(),
+                progress: None,
+                stage: None,
+                speed: None,
+                eta: None,
+                size_text: None,
+                output_path: None,
+                output_dir: None,
+                vocals_path: None,
+                instrumental_path: None,
+            extra_json: None,
+                error: None,
+                log_line: Some(line),
+            });
+        }
+    }
+
+    let status = child.wait().await;
+    let was_tracked = ACTIVE_DOWNLOADS.lock().unwrap().remove(&req.id).is_some();
+
+    if !was_tracked {
+        emit(JobEvent {
+            id: req.id,
+            kind: "download".into(),
+            status: "cancelled".into(),
+            progress: None,
+            stage: Some("Cancelled".into()),
+            speed: None,
+            eta: None,
+            size_text: None,
+            output_path: None,
+            output_dir: None,
+            vocals_path: None,
+            instrumental_path: None,
+            extra_json: None,
+            error: None,
+            log_line: Some("Download cancelled by user.".into()),
+        });
+    } else if matches!(status, Ok(s) if s.success()) {
+        let final_dir = final_output_path
+            .as_ref()
+            .and_then(|p| Path::new(p).parent())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| out_dir.clone());
+        emit(JobEvent {
+            id: req.id,
+            kind: "download".into(),
+            status: "completed".into(),
+            progress: Some(100.0),
+            stage: Some("Completed".into()),
+            speed: None,
+            eta: None,
+            size_text: None,
+            output_path: final_output_path.clone(),
+            output_dir: Some(final_dir),
+            vocals_path: None,
+            instrumental_path: None,
+            extra_json: None,
+            error: None,
+            log_line: Some(
+                final_output_path
+                    .map(|p| format!("Saved -> {p}"))
+                    .unwrap_or_else(|| "Download finished.".into()),
+            ),
+        });
+    } else {
+        emit(JobEvent {
+            id: req.id,
+            kind: "download".into(),
+            status: "failed".into(),
+            progress: None,
+            stage: Some("Failed".into()),
+            speed: None,
+            eta: None,
+            size_text: None,
+            output_path: None,
+            output_dir: None,
+            vocals_path: None,
+            instrumental_path: None,
+            extra_json: None,
+            error: Some(if last_error_line.is_empty() {
+                "yt-dlp failed.".into()
+            } else {
+                last_error_line
+            }),
+            log_line: None,
+        });
+    }
+}
+
+pub async fn cancel_download_job(id: &str) -> bool {
+    let pid = ACTIVE_DOWNLOADS.lock().unwrap().remove(id);
+    if let Some(pid) = pid {
+        let _ = Command::new("taskkill")
+            .args(["/pid", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .await;
+        return true;
+    }
+    false
+}

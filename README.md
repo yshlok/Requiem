@@ -1,0 +1,57 @@
+# Requiem
+
+**Requiem** is a minimalist monochrome desktop media suite built for short-form and anime/AMV video editors on Windows using **Tauri v2 (Rust)** + **React / TypeScript** + ephemeral **Python CUDA / Vulkan / FFmpeg** workers.
+
+Designed for zero idle resource usage (~27–28 MB RAM at rest), no flashy accents, and lossless-grade editing workflows.
+
+---
+
+## Active Studio Modules
+
+1. **Downloader** (`src/views/DownloaderView.tsx`, `src-tauri/src/downloader.rs`)
+   - Downloads videos and audio via `yt-dlp` + `ffmpeg` across YouTube, TikTok, Instagram, X, Reddit, Twitch, etc.
+   - Maintains separate persistent output folders for Video (`videoDownloadDir`) and Audio (`audioDownloadDir`).
+   - Built-in clip trimming, quality presets, container/codec selection (`MP4`, `MOV`, `MKV`, `WEBM`, `WAV`, `FLAC`, `M4A`, `MP3`), watermark removal flags, and persistent UI options.
+2. **SVFI Interpolation** (`src/views/SvfiView.tsx`, `src-tauri/src/svfi.rs`)
+   - Standalone **RIFE v4.26** (`rife-ncnn-vulkan`) frame interpolation (`2x`, `4x`, `8x`, `10x`, `12x`, `16x`) with exact NTSC frame-rate preservation, fast packet PTS trim seeking, `64x40` rawvideo scene-cut protection, and anime duplicate-frame smoothness collapsing.
+   - Horizontal 16:9 playable `<video>` preview + **Full Folder** sequential batch interpolation.
+   - Optional **Enhance Details** (source deblocking + Contrast Adaptive Sharpening `cas`) and toggleable **Remove Captions & Text** (`engine/worker_text_remove.py` using RapidOCR + Big-LaMa CUDA inpainting before RIFE).
+   - 6 focused output encoders (`H.264`, `HEVC`, `AVI Lossless` UtVideo, `ProRes 422`, `MOV`, `PNG Seq`) with visible Windows Explorer thumbnails and After Effects compatibility.
+3. **Vocal Remover** (`src/views/VocalRemoverView.tsx`, `src-tauri/src/separator.rs`, `engine/worker_separate.py`)
+   - Stem separation (`mel_band_roformer`, `mdx_inst_hq`, `htdemucs_ft`) with a dedicated dual-stem waveform player (`src/components/DualStemPlayer.tsx`) and dedicated output directory (`separationDir`).
+4. **Queue & Settings** (`src/views/QueueView.tsx`, `src/views/SettingsView.tsx`)
+   - Persistent job history, cross-tab routing (Downloader -> SVFI / Vocal Remover), per-tool output directories, and hardware status checks.
+
+---
+
+## Fresh Machine Setup (Windows)
+
+Runtime binaries, Python virtual environments, and model checkpoints are git-ignored under `engine/`. After cloning:
+
+### 1. Prerequisites
+- **Node.js** (v22+ / v24+) & npm
+- **Rust & Cargo** (`x86_64-pc-windows-msvc`) + Visual Studio Build Tools (Desktop C++)
+- **Python 3.12** (or `uv`) for AI workers
+
+### 2. Install Frontend & Build Desktop Executable
+```powershell
+npm install
+npm run typecheck
+npm run build
+```
+Output executable: `src-tauri/target/release/requiem.exe`
+
+### 3. Populate Runtime Assets (`engine/`)
+- **`engine/bin/`**: `ffmpeg.exe` (with NVENC + `libx264` + `libx265` + `prores_ks` + `utvideo`), `ffprobe.exe`, `yt-dlp.exe`, `uv.exe`
+- **`engine/rife/`**:
+  - `rife-ncnn-vulkan.exe` + `vcomp140.dll` (from `TNTwise/rife-ncnn-vulkan` 20250112+ release — required for `rife-v4.26`)
+  - `engine/rife/model/rife-v4.26/` containing `flownet.param` & `flownet.bin` (also checks `C:\Users\4real\Desktop\Scripts\Requiem-RIFE-Assets` as fallback)
+- **`engine/models/lama/big-lama.pt`**: Big-LaMa TorchScript checkpoint (for caption/watermark removal)
+- **`engine/.venv/`** (Python 3.12 + CUDA PyTorch):
+  - Core packages: `torch` (CUDA 12.8+), `onnxruntime-directml`, `audio-separator`, `opencv-python`, `pillow`, `pyclipper`, `shapely`, `rapidocr-onnxruntime` (`--no-deps` so NumPy/Pillow/Torch versions are preserved)
+
+---
+
+## Repository Hygiene & Documentation
+- Technical architecture & pipeline internals: [`ARCHITECTURE.md`](./ARCHITECTURE.md)
+- AI coding agent instructions (for Antigravity across devices): [`AGENTS.md`](./AGENTS.md)

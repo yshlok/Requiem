@@ -1,0 +1,49 @@
+/* Requiem Design Tokens — Strict Achromatic Monochrome (R === G === B) */
+:root {
+  color-scheme: dark;
+
+  /* Surface Elevation Scale */
+  --bg-void: #000000;
+  --bg-shell: #050505;
+  --bg-rail: #0a0a0a;
+  --bg-card: #111111;
+  --bg-control: #181818;
+  --bg-hover: #212121;
+  --bg-active: #2b2b2b;
+
+  /* Peak CTA & Progress */
+  --bg-cta: #ffffff;
+  --bg-cta-hover: #e6e6e6;
+  --bg-cta-active: #cccccc;
+
+  /* Inks */
+  --ink-primary: #ffffff;
+  --ink-secondary: #a3a3a3;
+  --ink-muted: #666666;
+  --ink-faint: #3d3d3d;
+  --ink-inverse: #050505;
+
+  /* Overlays & Waveform */
+  --scrim-dark: rgba(0, 0, 0, 0.72);
+  --specular-faint: rgba(255, 255, 255, 0.04);
+  --focus-ring: rgba(255, 255, 255, 0.42);
+  --waveform-vocal: #ffffff;
+  --waveform-inst: #7a7a7a;
+  --waveform-unplayed: rgba(255, 255, 255, 0.16);
+
+  /* Radii */
+  --radius-card: 14px;
+  --radius-control: 10px;
+  --radius-pill: 8px;
+  --radius-full: 9999px;
+
+  /* Typography */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', 'SF Mono', Consolas, monospace;
+
+  /* Motion (Zero-idle-strain curves) */
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-press: cubic-bezier(0.2, 0, 0, 1);
+  --dur-fast: 120ms;
+  --dur-base: 220ms;
+}

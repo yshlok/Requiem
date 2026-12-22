@@ -1,0 +1,15 @@
+node_modules/
+dist/
+dist-electron/
+app-dist/
+src-tauri/target/
+src-tauri/gen/schemas/
+engine/bin/
+engine/.venv/
+engine/models/
+engine/rife/
+engine/rife_v426/
+engine/__pycache__/
+*.log
+.DS_Store
+Thumbs.db

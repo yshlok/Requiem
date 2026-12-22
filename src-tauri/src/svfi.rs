@@ -1,0 +1,1450 @@
+use crate::binaries::{probe_media_file, resolve_binaries, CREATE_NO_WINDOW};
+use crate::models::{AppSettings, JobEvent, SvfiRequest};
+use once_cell::sync::Lazy;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Mutex;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+
+static SVFI_QUEUE_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+static ACTIVE_SVFI_PID: Lazy<Mutex<HashMap<String, u32>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static CANCELLED_SVFI: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+
+struct TempGuard(PathBuf);
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c == ' ').to_string();
+    if trimmed.is_empty() {
+        "clip".into()
+    } else {
+        trimmed
+    }
+}
+
+fn format_fps_label(fps: f64) -> String {
+    let rounded = (fps * 1000.0).round() / 1000.0;
+    let s = format!("{rounded:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn normalize_ntsc_fps(raw_fps: f64, factor: u32, safe_fps_cap: bool) -> (String, f64) {
+    let ntsc_bases = [24.0_f64, 30.0, 48.0, 60.0, 90.0, 120.0, 240.0];
+    for base in ntsc_bases {
+        let ntsc = base * 1000.0 / 1001.0;
+        if (raw_fps - ntsc).abs() < 0.06 {
+            let num = (base as u64) * 1000 * (factor as u64);
+            let den = 1001_u64;
+            let out_fps = (num as f64) / (den as f64);
+            if safe_fps_cap && out_fps > 480.0 {
+                return ("480".into(), 480.0);
+            }
+            return (format!("{num}/{den}"), out_fps);
+        }
+    }
+    let out_fps = raw_fps * (factor as f64);
+    if safe_fps_cap && out_fps > 480.0 {
+        return ("480".into(), 480.0);
+    }
+    (format!("{out_fps:.6}"), out_fps)
+}
+
+fn compute_effective_factor_and_fps(
+    src_fps: f64,
+    req: &SvfiRequest,
+) -> (u32, String, f64, Option<String>) {
+    if req.fps_mode == "target_fps" && req.target_fps > src_fps {
+        let mut desired = req.target_fps;
+        if req.safe_fps_cap && desired > 480.0 {
+            desired = 480.0;
+        }
+        let ratio = desired / src_fps;
+        let allowed = [2_u32, 4, 8, 10, 12, 16];
+        let chosen_factor = allowed
+            .into_iter()
+            .find(|&f| (f as f64) >= ratio - 0.01)
+            .unwrap_or(16);
+        let (rife_rational, rife_fps) = normalize_ntsc_fps(src_fps, chosen_factor, false);
+        let target_filter = if (rife_fps - desired).abs() > 0.05 {
+            Some(format!("fps=fps={desired:.3}"))
+        } else {
+            None
+        };
+        let final_fps = if target_filter.is_some() { desired } else { rife_fps };
+        (chosen_factor, rife_rational, final_fps, target_filter)
+    } else {
+        let f = req.factor.clamp(2, 16);
+        let (r, out_fps) = normalize_ntsc_fps(src_fps, f, req.safe_fps_cap);
+        (f, r, out_fps, None)
+    }
+}
+
+fn parse_ts(raw: &str) -> f64 {
+    let clean = raw.trim();
+    if let Ok(v) = clean.parse::<f64>() {
+        return v.max(0.0);
+    }
+    let parts: Vec<f64> = clean
+        .split(':')
+        .filter_map(|p| p.parse::<f64>().ok())
+        .collect();
+    match parts.len() {
+        2 => (parts[0] * 60.0 + parts[1]).max(0.0),
+        3 => (parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]).max(0.0),
+        _ => 0.0,
+    }
+}
+
+fn unique_output_path(out_dir: &Path, stem: &str, ext: &str, is_dir: bool) -> PathBuf {
+    let first = if is_dir {
+        out_dir.join(stem)
+    } else {
+        out_dir.join(format!("{stem}.{ext}"))
+    };
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=999 {
+        let candidate = if is_dir {
+            out_dir.join(format!("{stem} ({n})"))
+        } else {
+            out_dir.join(format!("{stem} ({n}).{ext}"))
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+fn is_16bit_png(path: &Path) -> bool {
+    if let Ok(bytes) = std::fs::read(path) {
+        if bytes.len() >= 26 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+            return bytes[24] == 16;
+        }
+    }
+    false
+}
+
+fn collect_numbered_pngs(dir: &Path) -> Vec<PathBuf> {
+    let mut items: Vec<(u64, PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                if let Some(stem) = name.strip_suffix(".png") {
+                    if stem.len() == 8 && stem.chars().all(|c| c.is_ascii_digit()) {
+                        if let Ok(idx) = stem.parse::<u64>() {
+                            items.push((idx, p));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    items.sort_by_key(|(idx, _)| *idx);
+    items.into_iter().map(|(_, p)| p).collect()
+}
+
+fn count_numbered_pngs(dir: &Path) -> usize {
+    let mut cnt = 0usize;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            if let Some(name) = ent.file_name().to_str() {
+                if let Some(stem) = name.strip_suffix(".png") {
+                    if stem.len() == 8 && stem.chars().all(|c| c.is_ascii_digit()) {
+                        cnt += 1;
+                    }
+                }
+            }
+        }
+    }
+    cnt
+}
+
+async fn run_command_tracked(
+    job_id: &str,
+    exe: &Path,
+    args: &[String],
+) -> Result<(bool, String), String> {
+    if CANCELLED_SVFI.lock().unwrap().contains(job_id) {
+        return Err("Cancelled by user.".into());
+    }
+    let mut cmd = Command::new(exe);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(args);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(pid) = child.id() {
+        ACTIVE_SVFI_PID.lock().unwrap().insert(job_id.to_string(), pid);
+    }
+
+    let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
+    ACTIVE_SVFI_PID.lock().unwrap().remove(job_id);
+
+    if CANCELLED_SVFI.lock().unwrap().contains(job_id) {
+        return Err("Cancelled by user.".into());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Ok((out.status.success(), stderr))
+}
+
+async fn fast_pts_seek_seconds(
+    job_id: &str,
+    ffmpeg: &Path,
+    input_path: &str,
+    first_frame: usize,
+    count: usize,
+) -> Option<f64> {
+    let limit = (first_frame + count + 32).to_string();
+    let args = vec![
+        "-i".into(),
+        input_path.to_string(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
+        "-c:v".into(),
+        "copy".into(),
+        "-frames:v".into(),
+        limit,
+        "-f".into(),
+        "framehash".into(),
+        "-hash".into(),
+        "crc32".into(),
+        "pipe:1".into(),
+    ];
+
+    if CANCELLED_SVFI.lock().unwrap().contains(job_id) {
+        return None;
+    }
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(&args);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::null());
+
+    let out = cmd.output().await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let mut tb: Option<f64> = None;
+    let mut pts_list: Vec<i64> = Vec::new();
+
+    for line in txt.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("#tb 0:") {
+            let mut parts = rest.trim().split('/');
+            if let (Some(n), Some(d)) = (
+                parts.next().and_then(|s| s.trim().parse::<f64>().ok()),
+                parts.next().and_then(|s| s.trim().parse::<f64>().ok()),
+            ) {
+                if d > 0.0 {
+                    tb = Some(n / d);
+                }
+            }
+            continue;
+        }
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = l.split(',').collect();
+        if cols.len() >= 3 && cols[0].trim() == "0" {
+            if let Ok(pts) = cols[2].trim().parse::<i64>() {
+                pts_list.push(pts);
+            }
+        }
+    }
+
+    let tb_val = tb?;
+    if pts_list.len() <= first_frame || first_frame == 0 {
+        return None;
+    }
+    pts_list.sort_unstable();
+    let mid_pts = ((pts_list[first_frame - 1] as f64) + (pts_list[first_frame] as f64)) / 2.0;
+    let rel_sec = (mid_pts - (pts_list[0] as f64)) * tb_val;
+    if rel_sec.is_finite() && rel_sec > 0.0 {
+        Some(rel_sec)
+    } else {
+        None
+    }
+}
+
+struct FrameScanMetrics {
+    mad: f64,
+    is_cut: bool,
+}
+
+async fn scan_frames_64x40(
+    job_id: &str,
+    ffmpeg: &Path,
+    src_8bit_dir: &Path,
+    sensitivity: &str,
+) -> Result<Vec<FrameScanMetrics>, String> {
+    let pattern = src_8bit_dir.join("frame_%08d.png");
+    let args = vec![
+        "-i".into(),
+        pattern.to_string_lossy().to_string(),
+        "-vf".into(),
+        "scale=64:40:flags=area".into(),
+        "-pix_fmt".into(),
+        "rgb24".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "pipe:1".into(),
+    ];
+
+    if CANCELLED_SVFI.lock().unwrap().contains(job_id) {
+        return Err("Cancelled by user.".into());
+    }
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(&args);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::null());
+
+    let out = cmd.output().await.map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("Failed to scan frames for scene cuts.".into());
+    }
+
+    const PIXELS: usize = 64 * 40;
+    const FRAME_BYTES: usize = PIXELS * 3;
+    let raw = out.stdout;
+    let num_frames = raw.len() / FRAME_BYTES;
+    if num_frames < 2 {
+        return Ok(Vec::new());
+    }
+
+    let compute_hist = |frame: &[u8]| -> [f64; 64] {
+        let mut hist = [0.0_f64; 64];
+        for px in frame.chunks_exact(3) {
+            let r = (px[0] >> 6) as usize;
+            let g = (px[1] >> 6) as usize;
+            let b = (px[2] >> 6) as usize;
+            hist[(r << 4) | (g << 2) | b] += 1.0;
+        }
+        let inv = 1.0 / (PIXELS as f64);
+        for h in &mut hist {
+            *h *= inv;
+        }
+        hist
+    };
+
+    let mut metrics = Vec::with_capacity(num_frames - 1);
+    let mut prev = &raw[0..FRAME_BYTES];
+    let mut prev_hist = compute_hist(prev);
+
+    for i in 1..num_frames {
+        let cur = &raw[i * FRAME_BYTES..(i + 1) * FRAME_BYTES];
+        let cur_hist = compute_hist(cur);
+
+        let mut abs_sum: u64 = 0;
+        let mut changed_px: usize = 0;
+        for (p0, p1) in prev.chunks_exact(3).zip(cur.chunks_exact(3)) {
+            let dr = (p1[0] as i32 - p0[0] as i32).unsigned_abs();
+            let dg = (p1[1] as i32 - p0[1] as i32).unsigned_abs();
+            let db = (p1[2] as i32 - p0[2] as i32).unsigned_abs();
+            let px_diff = dr + dg + db;
+            abs_sum += px_diff as u64;
+            if px_diff > 75 {
+                changed_px += 1;
+            }
+        }
+
+        let mad = (abs_sum as f64) / ((PIXELS * 3) as f64);
+        let changed_ratio = (changed_px as f64) / (PIXELS as f64);
+        let mut l1 = 0.0_f64;
+        for b in 0..64 {
+            l1 += (cur_hist[b] - prev_hist[b]).abs();
+        }
+        let hist_diff = 0.5 * l1;
+
+        let is_cut = match sensitivity {
+            "strict" => {
+                (mad >= 54.0 && changed_ratio >= 0.74 && hist_diff >= 0.34)
+                    || (mad >= 80.0 && changed_ratio >= 0.86)
+            }
+            "relaxed" => {
+                (mad >= 88.0 && changed_ratio >= 0.92 && hist_diff >= 0.52)
+                    || (mad >= 112.0 && changed_ratio >= 0.96)
+            }
+            _ => {
+                (mad >= 70.0 && changed_ratio >= 0.85 && hist_diff >= 0.42)
+                    || (mad >= 95.0 && changed_ratio >= 0.92)
+            }
+        };
+
+        metrics.push(FrameScanMetrics { mad, is_cut });
+        prev = cur;
+        prev_hist = cur_hist;
+    }
+
+    Ok(metrics)
+}
+
+fn copy_or_link(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if dst.exists() {
+        let _ = std::fs::remove_file(dst);
+    }
+    if std::fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(src, dst).map(|_| ())
+}
+
+fn make_event(
+    id: &str,
+    status: &str,
+    progress: Option<f64>,
+    stage: Option<&str>,
+    log: Option<String>,
+) -> JobEvent {
+    JobEvent {
+        id: id.to_string(),
+        kind: "svfi".into(),
+        status: status.to_string(),
+        progress,
+        stage: stage.map(str::to_string),
+        speed: None,
+        eta: None,
+        size_text: None,
+        output_path: None,
+        output_dir: None,
+        vocals_path: None,
+        instrumental_path: None,
+        extra_json: None,
+        error: None,
+        log_line: log,
+    }
+}
+
+pub async fn run_svfi_job<F>(req: SvfiRequest, settings: AppSettings, emit: F)
+where
+    F: Fn(JobEvent) + Send + Sync + 'static,
+{
+    emit(make_event(
+        &req.id,
+        "queued",
+        Some(0.0),
+        Some("Queued"),
+        Some("Waiting in SVFI queue...".into()),
+    ));
+
+    let _queue_guard = SVFI_QUEUE_LOCK.lock().await;
+
+    if CANCELLED_SVFI.lock().unwrap().remove(&req.id) {
+        emit(make_event(
+            &req.id,
+            "cancelled",
+            None,
+            Some("Cancelled"),
+            Some("Cancelled before start.".into()),
+        ));
+        return;
+    }
+
+    let result = run_svfi_inner(&req, &settings, &emit).await;
+    CANCELLED_SVFI.lock().unwrap().remove(&req.id);
+    ACTIVE_SVFI_PID.lock().unwrap().remove(&req.id);
+
+    if let Err(err_msg) = result {
+        if err_msg.contains("Cancelled by user") {
+            emit(make_event(
+                &req.id,
+                "cancelled",
+                None,
+                Some("Cancelled"),
+                Some("SVFI job cancelled.".into()),
+            ));
+        } else {
+            emit(JobEvent {
+                id: req.id.clone(),
+                kind: "svfi".into(),
+                status: "failed".into(),
+                progress: None,
+                stage: Some("Failed".into()),
+                speed: None,
+                eta: None,
+                size_text: None,
+                output_path: None,
+                output_dir: None,
+                vocals_path: None,
+                instrumental_path: None,
+                extra_json: None,
+                error: Some(err_msg.clone()),
+                log_line: Some(format!("ERROR: {err_msg}")),
+            });
+        }
+    }
+}
+
+async fn run_svfi_inner<F>(
+    req: &SvfiRequest,
+    settings: &AppSettings,
+    emit: &F,
+) -> Result<(), String>
+where
+    F: Fn(JobEvent) + Send + Sync + 'static,
+{
+    let bins = resolve_binaries().await;
+    let ffmpeg = bins
+        .ffmpeg
+        .ok_or_else(|| "FFmpeg binary not found.".to_string())?;
+    let flow_exe = bins.flow_exe.ok_or_else(|| {
+        "RIFE flow.exe not found at C:\\Users\\4real\\Desktop\\Scripts\\Requiem-RIFE-Assets\\flow.exe"
+            .to_string()
+    })?;
+    let resolve_model_dir = |name: &str| -> Option<PathBuf> {
+        bins.rife_model_dirs
+            .iter()
+            .map(|d| d.join(name))
+            .find(|p| p.join("flownet.param").exists() && p.join("flownet.bin").exists())
+    };
+    let (chosen_model_name, model_dir) = if let Some(p) = resolve_model_dir(&req.model) {
+        (req.model.clone(), p)
+    } else if let Some(p) = resolve_model_dir("rife-v4.26") {
+        ("rife-v4.26".to_string(), p)
+    } else if let Some(p) = resolve_model_dir("rife-v4.22") {
+        ("rife-v4.22".to_string(), p)
+    } else {
+        return Err(format!(
+            "RIFE model '{}' missing flownet.param/bin.",
+            req.model
+        ));
+    };
+
+    let out_dir_str = req
+        .output_dir
+        .clone()
+        .unwrap_or_else(|| settings.svfi_dir.clone());
+    let out_dir = PathBuf::from(&out_dir_str);
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+
+    let temp_root = std::env::temp_dir().join(format!("requiem_svfi_{}", req.id));
+    let _temp_guard = TempGuard(temp_root.clone());
+    let src_raw_dir = temp_root.join("src_raw");
+    let src_8bit_dir = temp_root.join("src_8bit");
+    let rife_in_dir = temp_root.join("rife_in");
+    let rife_out_dir = temp_root.join("rife_out");
+    let final_seq_dir = temp_root.join("final_seq");
+
+    for d in [
+        &src_raw_dir,
+        &src_8bit_dir,
+        &rife_in_dir,
+        &rife_out_dir,
+        &final_seq_dir,
+    ] {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+
+    emit(make_event(
+        &req.id,
+        "running",
+        Some(2.0),
+        Some("Probing source"),
+        Some(format!("Probing {}...", req.input_path)),
+    ));
+
+    let probe = probe_media_file(req.input_path.clone()).await?;
+    let src_fps = probe.fps.filter(|f| *f > 0.1).unwrap_or(30.0);
+    let width = probe.width.unwrap_or(1920);
+    let height = probe.height.unwrap_or(1080);
+
+    let (factor, fps_rational, target_fps, target_fps_filter) =
+        compute_effective_factor_and_fps(src_fps, req);
+
+    let use_uhd_flag = match req.flow_scale.as_str() {
+        "half" => true,
+        "full" => false,
+        _ => width > 1920 || height > 1080,
+    };
+
+    // 1. Frame Extraction (with fast PTS packet seek when firstFrame >= 240)
+    emit(make_event(
+        &req.id,
+        "running",
+        Some(5.0),
+        Some("Extracting frames"),
+        Some(format!(
+            "Extracting lossless RGB PNG frames ({src_fps:.3} fps -> {factor}x)..."
+        )),
+    ));
+
+    let mut trim_lookahead_used = false;
+    let mut trim_target_count: usize = 0;
+    let mut trim_start_sec_for_audio: f64 = 0.0;
+    let mut trim_span_for_audio: f64 = 0.0;
+
+    let mut ext_args: Vec<String> = Vec::new();
+    let input_ext = Path::new(&req.input_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| format!(".{}", s.to_lowercase()))
+        .unwrap_or_default();
+    let container_seekable = matches!(
+        input_ext.as_str(),
+        ".mp4" | ".m4v" | ".mov" | ".mkv" | ".webm" | ".avi"
+    );
+
+    if req.trim_enabled {
+        let s_sec = parse_ts(&req.trim_start);
+        let e_sec = parse_ts(&req.trim_end);
+        let first_frame = (s_sec * src_fps).floor() as usize;
+        let last_frame = (e_sec * src_fps).ceil() as usize;
+        let count = last_frame.saturating_sub(first_frame).max(2);
+        trim_target_count = count;
+        trim_start_sec_for_audio = s_sec;
+        trim_span_for_audio = if e_sec > s_sec {
+            e_sec - s_sec
+        } else {
+            (count as f64) / src_fps
+        };
+
+        if first_frame >= 240 && container_seekable {
+            emit(make_event(
+                &req.id,
+                "running",
+                Some(6.0),
+                Some("Fast PTS seek"),
+                Some(format!(
+                    "Running fast packet PTS seek to frame {first_frame}..."
+                )),
+            ));
+            if let Some(rel_sec) =
+                fast_pts_seek_seconds(&req.id, &ffmpeg, &req.input_path, first_frame, count).await
+            {
+                ext_args.extend(["-ss".into(), format!("{rel_sec:.6}")]);
+                ext_args.extend(["-i".into(), req.input_path.clone()]);
+                ext_args.extend(["-frames:v".into(), (count + 1).to_string()]);
+                trim_lookahead_used = true;
+            } else {
+                ext_args.extend(["-ss".into(), format!("{s_sec:.6}")]);
+                ext_args.extend(["-i".into(), req.input_path.clone()]);
+                ext_args.extend(["-frames:v".into(), (count + 1).to_string()]);
+                trim_lookahead_used = true;
+            }
+        } else {
+            if s_sec > 0.0 {
+                ext_args.extend(["-ss".into(), format!("{s_sec:.6}")]);
+            }
+            ext_args.extend(["-i".into(), req.input_path.clone()]);
+            ext_args.extend(["-frames:v".into(), (count + 1).to_string()]);
+            trim_lookahead_used = true;
+        }
+    } else {
+        ext_args.extend(["-i".into(), req.input_path.clone()]);
+    }
+
+    let use_enhance = req.detail_enhance || req.deblock || req.cas_sharpen;
+    let extract_vf = if use_enhance {
+        "deblock=filter=weak:block=4,hqdn3d=0.8:0.8:1.5:1.5,format=pix_fmts=rgb24|rgb48be"
+    } else {
+        "format=pix_fmts=rgb24|rgb48be"
+    };
+
+    ext_args.extend([
+        "-vf".into(),
+        extract_vf.into(),
+        "-c:v".into(),
+        "png".into(),
+        "-fps_mode".into(),
+        "passthrough".into(),
+        "-compression_level".into(),
+        "1".into(),
+        src_raw_dir
+            .join("frame_%08d.png")
+            .to_string_lossy()
+            .to_string(),
+    ]);
+
+    let (ok, err) = run_command_tracked(&req.id, &ffmpeg, &ext_args).await?;
+    if !ok {
+        return Err(if err.is_empty() {
+            "Frame extraction failed.".into()
+        } else {
+            err
+        });
+    }
+
+    let mut raw_frames = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&src_raw_dir) {
+        let mut pairs: Vec<(u64, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let name = p.file_name()?.to_str()?;
+                let num_s = name.strip_prefix("frame_")?.strip_suffix(".png")?;
+                let n = num_s.parse::<u64>().ok()?;
+                Some((n, p))
+            })
+            .collect();
+        pairs.sort_by_key(|(n, _)| *n);
+        raw_frames = pairs.into_iter().map(|(_, p)| p).collect();
+    }
+
+    if raw_frames.len() < 2 {
+        return Err("Source video has fewer than 2 frames to interpolate.".into());
+    }
+
+    let source_count = raw_frames.len();
+    let has_exact_lookahead = trim_lookahead_used && source_count == trim_target_count + 1;
+
+    // 1b. Optional AI Caption & Watermark Removal (before RIFE interpolation)
+    if req.remove_captions {
+        let python = bins
+            .python
+            .clone()
+            .ok_or_else(|| "Python AI environment not found for caption removal.".to_string())?;
+        if !bins.text_remove_script.exists() {
+            return Err("worker_text_remove.py missing in engine folder.".into());
+        }
+
+        emit(make_event(
+            &req.id,
+            "running",
+            Some(10.0),
+            Some("Scanning captions"),
+            Some("Detecting and removing captions/text overlays before interpolation...".into()),
+        ));
+
+        let mut tr_cmd = Command::new(&python);
+        tr_cmd.creation_flags(CREATE_NO_WINDOW);
+        tr_cmd.args([
+            "-u",
+            bins.text_remove_script.to_string_lossy().as_ref(),
+            "--input-dir",
+            src_raw_dir.to_string_lossy().as_ref(),
+        ]);
+        tr_cmd.stdout(Stdio::piped());
+        tr_cmd.stderr(Stdio::piped());
+
+        let mut tr_child = tr_cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start caption remover: {e}"))?;
+        if let Some(pid) = tr_child.id() {
+            ACTIVE_SVFI_PID.lock().unwrap().insert(req.id.clone(), pid);
+        }
+
+        let tr_stdout = tr_child.stdout.take();
+        let tr_stderr = tr_child.stderr.take();
+        let err_fut = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            if let Some(e) = tr_stderr {
+                let mut r = BufReader::new(e).lines();
+                while let Ok(Some(l)) = r.next_line().await {
+                    lines.push(l);
+                }
+            }
+            lines
+        });
+
+        if let Some(out) = tr_stdout {
+            let mut r = BufReader::new(out).lines();
+            while let Ok(Some(line)) = r.next_line().await {
+                if CANCELLED_SVFI.lock().unwrap().contains(&req.id) {
+                    let _ = cancel_svfi_job(&req.id).await;
+                    return Err("Cancelled by user.".into());
+                }
+                if let Some(rest) = line.strip_prefix("[PROGRESS]") {
+                    let parts: Vec<&str> = rest.splitn(3, '|').collect();
+                    let sub_pct = parts
+                        .first()
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .unwrap_or(0.0);
+                    let stage_txt = parts.get(1).map(|s| s.trim()).unwrap_or("Removing captions");
+                    let msg_txt = parts.get(2).map(|s| s.trim()).unwrap_or("");
+                    let mapped_pct = 10.0 + (sub_pct.clamp(0.0, 100.0) / 100.0) * 12.0;
+                    emit(make_event(
+                        &req.id,
+                        "running",
+                        Some(mapped_pct),
+                        Some(stage_txt),
+                        if msg_txt.is_empty() { None } else { Some(msg_txt.to_string()) },
+                    ));
+                }
+            }
+        }
+
+        let status = tr_child.wait().await.map_err(|e| e.to_string())?;
+        ACTIVE_SVFI_PID.lock().unwrap().remove(&req.id);
+        let err_lines = err_fut.await.unwrap_or_default();
+        if CANCELLED_SVFI.lock().unwrap().contains(&req.id) {
+            return Err("Cancelled by user.".into());
+        }
+        if !status.success() {
+            let tail = err_lines.into_iter().rev().take(4).collect::<Vec<_>>().join(" | ");
+            return Err(if tail.is_empty() {
+                "Caption removal step failed.".into()
+            } else {
+                tail
+            });
+        }
+    }
+
+    // 2. 16-bit PNG Detection -> 8-bit working copy for flow.exe
+    let is_16bit = is_16bit_png(&raw_frames[0]);
+    let work_frames: Vec<PathBuf> = if is_16bit {
+        emit(make_event(
+            &req.id,
+            "running",
+            Some(12.0),
+            Some("Converting 16-bit working copy"),
+            Some("16-bit rgb48be source detected; preserving 16-bit anchors and creating 8-bit working frames for RIFE...".into()),
+        ));
+        let conv_args = vec![
+            "-i".into(),
+            src_raw_dir
+                .join("frame_%08d.png")
+                .to_string_lossy()
+                .to_string(),
+            "-pix_fmt".into(),
+            "rgb24".into(),
+            "-compression_level".into(),
+            "1".into(),
+            src_8bit_dir
+                .join("frame_%08d.png")
+                .to_string_lossy()
+                .to_string(),
+        ];
+        let (c_ok, c_err) = run_command_tracked(&req.id, &ffmpeg, &conv_args).await?;
+        if !c_ok {
+            return Err(if c_err.is_empty() {
+                "16-bit to 8-bit conversion failed.".into()
+            } else {
+                c_err
+            });
+        }
+        (1..=source_count)
+            .map(|idx| src_8bit_dir.join(format!("frame_{idx:08}.png")))
+            .collect()
+    } else {
+        raw_frames.clone()
+    };
+
+    // 3. Scene-Cut Detection & Duplicate Frame Smoothness Mapping
+    emit(make_event(
+        &req.id,
+        "running",
+        Some(15.0),
+        Some("Scanning scene cuts"),
+        Some(format!(
+            "Scanning 64x40 RGB rawvideo (cut sensitivity: {})...",
+            req.scene_sensitivity
+        )),
+    ));
+
+    let scan_dir = if is_16bit {
+        &src_8bit_dir
+    } else {
+        &src_raw_dir
+    };
+    let scan_metrics =
+        scan_frames_64x40(&req.id, &ffmpeg, scan_dir, &req.scene_sensitivity).await?;
+    let cut_count = scan_metrics.iter().filter(|m| m.is_cut).count();
+
+    if cut_count > 0 {
+        emit(make_event(
+            &req.id,
+            "running",
+            Some(18.0),
+            Some("Scene cuts mapped"),
+            Some(format!(
+                "Detected {cut_count} hard scene cut(s). Cut-guard enabled: {}.",
+                req.scene_guard
+            )),
+        ));
+    }
+
+    struct SpanMap {
+        raw_anchor_idx: usize,
+        is_cut_after: bool,
+        span_frames: usize,
+    }
+
+    let mut span_maps: Vec<SpanMap> = Vec::new();
+    if req.dedup_enabled && !scan_metrics.is_empty() {
+        let mut i = 0usize;
+        let mut dedup_dropped = 0usize;
+        while i < source_count {
+            let anchor_idx = i;
+            let mut run_len = 1usize;
+            while i + run_len < source_count - 1 {
+                let m = &scan_metrics[i + run_len - 1];
+                if !m.is_cut && m.mad <= req.dedup_threshold {
+                    run_len += 1;
+                    dedup_dropped += 1;
+                } else {
+                    break;
+                }
+            }
+            let next_idx = i + run_len;
+            let is_cut_after = if next_idx > 0 && next_idx - 1 < scan_metrics.len() {
+                scan_metrics[next_idx - 1].is_cut
+            } else {
+                false
+            };
+            span_maps.push(SpanMap {
+                raw_anchor_idx: anchor_idx,
+                is_cut_after,
+                span_frames: if i + run_len < source_count {
+                    run_len * (factor as usize)
+                } else {
+                    1
+                },
+            });
+            i += run_len;
+        }
+        if dedup_dropped > 0 {
+            emit(make_event(
+                &req.id,
+                "running",
+                Some(20.0),
+                Some("Deduplicated frames"),
+                Some(format!(
+                    "Collapsed {dedup_dropped} duplicate frame(s) (MAD ≤ {:.2}) for true multi-span smooth flow.",
+                    req.dedup_threshold
+                )),
+            ));
+        }
+    } else {
+        for i in 0..source_count {
+            let is_cut_after = if i < scan_metrics.len() {
+                scan_metrics[i].is_cut
+            } else {
+                false
+            };
+            span_maps.push(SpanMap {
+                raw_anchor_idx: i,
+                is_cut_after,
+                span_frames: if i + 1 < source_count {
+                    factor as usize
+                } else {
+                    1
+                },
+            });
+        }
+    }
+
+    // Prepare contiguous input folder for uniform batch flow.exe pass
+    let rife_input_count = span_maps.len();
+    for (k, sm) in span_maps.iter().enumerate() {
+        let dst = rife_in_dir.join(format!("{:08}.png", k + 1));
+        copy_or_link(&work_frames[sm.raw_anchor_idx], &dst).map_err(|e| e.to_string())?;
+    }
+
+    let expected_rife_frames = (rife_input_count - 1) * (factor as usize) + 1;
+
+    // 4. RIFE Execution (rife-ncnn-vulkan)
+    emit(make_event(
+        &req.id,
+        "running",
+        Some(22.0),
+        Some(&format!("RIFE {} ({}x)", chosen_model_name, factor)),
+        Some(format!(
+            "Running {} on {} unique frames -> {} frames (UHD={}, TTA-Z={}, TTA-X={})...",
+            chosen_model_name, rife_input_count, expected_rife_frames, use_uhd_flag, req.temporal_tta, req.spatial_tta
+        )),
+    ));
+
+    let mut rife_args = vec![
+        "-i".into(),
+        rife_in_dir.to_string_lossy().to_string(),
+        "-o".into(),
+        rife_out_dir.to_string_lossy().to_string(),
+        "-m".into(),
+        model_dir.to_string_lossy().to_string(),
+        "-n".into(),
+        expected_rife_frames.to_string(),
+        "-j".into(),
+        "2:2:2".into(),
+        "-f".into(),
+        "%08d.png".into(),
+    ];
+    if req.temporal_tta {
+        rife_args.push("-z".into());
+    }
+    if req.spatial_tta {
+        rife_args.push("-x".into());
+    }
+    if use_uhd_flag {
+        rife_args.push("-u".into());
+    }
+
+    let mut rife_cmd = Command::new(&flow_exe);
+    rife_cmd.creation_flags(CREATE_NO_WINDOW);
+    rife_cmd.args(&rife_args);
+    rife_cmd.stdout(Stdio::piped());
+    rife_cmd.stderr(Stdio::piped());
+
+    let mut rife_child = rife_cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn flow.exe: {e}"))?;
+    if let Some(pid) = rife_child.id() {
+        ACTIVE_SVFI_PID.lock().unwrap().insert(req.id.clone(), pid);
+    }
+
+    let rife_stderr = rife_child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut lines = Vec::new();
+        if let Some(err) = rife_stderr {
+            let mut r = BufReader::new(err).lines();
+            while let Ok(Some(l)) = r.next_line().await {
+                lines.push(l);
+            }
+        }
+        lines
+    });
+
+    loop {
+        if CANCELLED_SVFI.lock().unwrap().contains(&req.id) {
+            let _ = cancel_svfi_job(&req.id).await;
+            return Err("Cancelled by user.".into());
+        }
+        if let Ok(Some(status)) = rife_child.try_wait() {
+            ACTIVE_SVFI_PID.lock().unwrap().remove(&req.id);
+            let err_lines = stderr_task.await.unwrap_or_default();
+            if !status.success() {
+                let tail = err_lines
+                    .into_iter()
+                    .rev()
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                return Err(if tail.is_empty() {
+                    format!("flow.exe exited with status {status}")
+                } else {
+                    tail
+                });
+            }
+            break;
+        }
+        let done_cnt = count_numbered_pngs(&rife_out_dir);
+        let pct = 22.0
+            + ((done_cnt as f64) / (expected_rife_frames.max(1) as f64)).clamp(0.0, 1.0) * 58.0;
+        emit(make_event(
+            &req.id,
+            "running",
+            Some(pct),
+            Some(&format!("Interpolating ({done_cnt}/{expected_rife_frames})")),
+            None,
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+
+    let rife_pngs = collect_numbered_pngs(&rife_out_dir);
+    if rife_pngs.len() < expected_rife_frames {
+        return Err(format!(
+            "RIFE output incomplete: expected {expected_rife_frames} frames, got {}.",
+            rife_pngs.len()
+        ));
+    }
+    for idx in 1..=expected_rife_frames {
+        if !rife_out_dir.join(format!("{idx:08}.png")).exists() {
+            return Err(format!("Missing RIFE frame {idx:08}.png."));
+        }
+    }
+
+    // 5. True Multi-Span Dedup Refinement + Anchor Restoration + Scene-Cut Guard
+    emit(make_event(
+        &req.id,
+        "running",
+        Some(82.0),
+        Some("Restoring anchors & cut guards"),
+        Some("Restoring exact source anchors and applying scene-cut/dedup spans...".into()),
+    ));
+
+    let mut out_seq_idx = 0usize;
+    let total_rife_spans = rife_input_count - 1;
+
+    for k in 0..total_rife_spans {
+        let sm = &span_maps[k];
+        let raw_anchor = &raw_frames[sm.raw_anchor_idx];
+        let rife_base = k * (factor as usize);
+
+        out_seq_idx += 1;
+        let anchor_dst = final_seq_dir.join(format!("{out_seq_idx:08}.png"));
+        copy_or_link(raw_anchor, &anchor_dst).map_err(|e| e.to_string())?;
+
+        let span_interp_count = sm.span_frames.saturating_sub(1);
+        if req.scene_guard && sm.is_cut_after {
+            for _ in 0..span_interp_count {
+                out_seq_idx += 1;
+                let dst = final_seq_dir.join(format!("{out_seq_idx:08}.png"));
+                copy_or_link(raw_anchor, &dst).map_err(|e| e.to_string())?;
+            }
+        } else if sm.span_frames == (factor as usize) {
+            for sub in 1..factor {
+                out_seq_idx += 1;
+                let rife_src =
+                    rife_out_dir.join(format!("{:08}.png", rife_base + (sub as usize) + 1));
+                let dst = final_seq_dir.join(format!("{out_seq_idx:08}.png"));
+                copy_or_link(&rife_src, &dst).map_err(|e| e.to_string())?;
+            }
+        } else {
+            // True multi-span RIFE pass for held duplicate poses (e.g. anime on twos/threes)
+            let next_anchor_idx = span_maps[k + 1].raw_anchor_idx;
+            let pair_in = temp_root.join(format!("pair_in_{k}"));
+            let pair_out = temp_root.join(format!("pair_out_{k}"));
+            let _ = std::fs::create_dir_all(&pair_in);
+            let _ = std::fs::create_dir_all(&pair_out);
+            copy_or_link(&work_frames[sm.raw_anchor_idx], &pair_in.join("00000001.png"))
+                .map_err(|e| e.to_string())?;
+            copy_or_link(&work_frames[next_anchor_idx], &pair_in.join("00000002.png"))
+                .map_err(|e| e.to_string())?;
+
+            let pair_target = sm.span_frames + 1;
+            let mut p_args = vec![
+                "-i".into(),
+                pair_in.to_string_lossy().to_string(),
+                "-o".into(),
+                pair_out.to_string_lossy().to_string(),
+                "-m".into(),
+                model_dir.to_string_lossy().to_string(),
+                "-n".into(),
+                pair_target.to_string(),
+                "-j".into(),
+                "2:2:2".into(),
+                "-f".into(),
+                "%08d.png".into(),
+            ];
+            if req.temporal_tta {
+                p_args.push("-z".into());
+            }
+            if req.spatial_tta {
+                p_args.push("-x".into());
+            }
+            if use_uhd_flag {
+                p_args.push("-u".into());
+            }
+
+            let (p_ok, _) = run_command_tracked(&req.id, &flow_exe, &p_args).await?;
+            if p_ok && count_numbered_pngs(&pair_out) >= pair_target {
+                for s in 1..=span_interp_count {
+                    out_seq_idx += 1;
+                    let src_f = pair_out.join(format!("{:08}.png", s + 1));
+                    let dst = final_seq_dir.join(format!("{out_seq_idx:08}.png"));
+                    copy_or_link(&src_f, &dst).map_err(|e| e.to_string())?;
+                }
+            } else {
+                // Safe fallback if pairwise sub-pass failed
+                for s in 1..=span_interp_count {
+                    out_seq_idx += 1;
+                    let frac = (s as f64) / ((span_interp_count + 1) as f64);
+                    let sub = (frac * (factor as f64)).round() as usize;
+                    let sub_clamped = sub.clamp(1, (factor as usize).saturating_sub(1));
+                    let rife_src =
+                        rife_out_dir.join(format!("{:08}.png", rife_base + sub_clamped + 1));
+                    let dst = final_seq_dir.join(format!("{out_seq_idx:08}.png"));
+                    copy_or_link(&rife_src, &dst).map_err(|e| e.to_string())?;
+                }
+            }
+            let _ = std::fs::remove_dir_all(&pair_in);
+            let _ = std::fs::remove_dir_all(&pair_out);
+        }
+    }
+
+    if !has_exact_lookahead {
+        out_seq_idx += 1;
+        let last_raw = &raw_frames[span_maps.last().unwrap().raw_anchor_idx];
+        let dst = final_seq_dir.join(format!("{out_seq_idx:08}.png"));
+        copy_or_link(last_raw, &dst).map_err(|e| e.to_string())?;
+    }
+
+    let final_frame_count = out_seq_idx;
+    if final_frame_count == 0 {
+        return Err("No frames produced for encoding.".into());
+    }
+
+    // 6. Output Naming & Universal Thumbnail-Ready Encoding
+    let clip_stem = sanitize_filename(&req.clip_name);
+    let fps_str = format_fps_label(target_fps);
+    let file_stem = format!("{clip_stem}-{factor}x-SVFI-{fps_str}fps");
+
+    let (ext, is_seq) = match req.encoder.as_str() {
+        "prores_422_hq" | "mov" | "prores_4444_xq" | "lossless_rgb" => ("mov", false),
+        "avi_lossless" => ("avi", false),
+        "png_seq" => ("png", true),
+        "jpg_seq" => ("jpg", true),
+        _ => ("mp4", false),
+    };
+
+    let output_target = unique_output_path(&out_dir, &file_stem, ext, is_seq);
+    if is_seq {
+        std::fs::create_dir_all(&output_target).map_err(|e| e.to_string())?;
+    }
+
+    emit(make_event(
+        &req.id,
+        "running",
+        Some(88.0),
+        Some("Encoding final output"),
+        Some(format!(
+            "Encoding {final_frame_count} frames @ {fps_str} fps ({chosen_model_name}) -> {}",
+            output_target.display()
+        )),
+    ));
+
+    let seq_input = final_seq_dir.join("%08d.png").to_string_lossy().to_string();
+
+    let mut vf_parts: Vec<String> = Vec::new();
+    if use_enhance {
+        vf_parts.push("cas=strength=0.32".into());
+    }
+    vf_parts.push("pad=ceil(iw/2)*2:ceil(ih/2)*2".into());
+    vf_parts.push(
+        "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int".into(),
+    );
+    if let Some(ref tf) = target_fps_filter {
+        vf_parts.push(tf.clone());
+    }
+    let vf_mp4 = vf_parts.join(",");
+    let vf_pro_avi = if use_enhance {
+        "cas=strength=0.32,pad=ceil(iw/2)*2:ceil(ih/2)*2".to_string()
+    } else {
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2".to_string()
+    };
+
+    let h264_level = if width <= 1920 && height <= 1080 && target_fps <= 480.0 {
+        "5.2"
+    } else {
+        "6.0"
+    };
+
+    let build_attempts = |encoder_choice: &str| -> Vec<(&'static str, Vec<String>)> {
+        let mut list: Vec<(&'static str, Vec<String>)> = Vec::new();
+        let pix_hevc_nv = if req.ten_bit { "p010le" } else { "yuv420p" };
+        let prof_hevc = if req.ten_bit { "main10" } else { "main" };
+        let pix_x265 = if req.ten_bit { "yuv420p10le" } else { "yuv420p" };
+
+        match encoder_choice {
+            "hevc_hw" => {
+                list.push(("hevc_nvenc", vec![
+                    "-c:v".into(), "hevc_nvenc".into(), "-profile:v".into(), prof_hevc.into(),
+                    "-pix_fmt".into(), pix_hevc_nv.into(), "-preset".into(), "p7".into(),
+                    "-tune".into(), "hq".into(), "-rc".into(), "constqp".into(), "-qp".into(), "4".into(),
+                    "-tag:v".into(), "hvc1".into(),
+                ]));
+                list.push(("hevc_amf", vec![
+                    "-c:v".into(), "hevc_amf".into(), "-quality".into(), "quality".into(),
+                    "-rc".into(), "cqp".into(), "-qp_i".into(), "4".into(), "-qp_p".into(), "4".into(),
+                    "-pix_fmt".into(), "yuv420p".into(), "-tag:v".into(), "hvc1".into(),
+                ]));
+                list.push(("hevc_qsv", vec![
+                    "-c:v".into(), "hevc_qsv".into(), "-global_quality".into(), "6".into(),
+                    "-pix_fmt".into(), "nv12".into(), "-tag:v".into(), "hvc1".into(),
+                ]));
+                list.push(("libx265", vec![
+                    "-c:v".into(), "libx265".into(), "-profile:v".into(), prof_hevc.into(),
+                    "-pix_fmt".into(), pix_x265.into(), "-preset".into(), "fast".into(),
+                    "-crf".into(), "6".into(), "-tag:v".into(), "hvc1".into(),
+                ]));
+            }
+            "avi_lossless" => {
+                list.push(("utvideo", vec![
+                    "-c:v".into(), "utvideo".into(), "-pix_fmt".into(), "rgb24".into(),
+                ]));
+                list.push(("ffv1", vec![
+                    "-c:v".into(), "ffv1".into(), "-level".into(), "3".into(),
+                    "-coder".into(), "1".into(), "-context".into(), "1".into(),
+                    "-g".into(), "1".into(), "-pix_fmt".into(), "rgb24".into(),
+                ]));
+            }
+            "prores_422_hq" => {
+                list.push(("prores_ks", vec![
+                    "-c:v".into(), "prores_ks".into(), "-profile:v".into(), "3".into(),
+                    "-pix_fmt".into(), "yuv422p10le".into(), "-colorspace".into(), "bt709".into(),
+                ]));
+            }
+            "mov" | "lossless_rgb" => {
+                list.push(("h264_nvenc", vec![
+                    "-c:v".into(), "h264_nvenc".into(), "-profile:v".into(), "high".into(),
+                    "-level".into(), h264_level.into(), "-pix_fmt".into(), "yuv420p".into(),
+                    "-preset".into(), "p7".into(), "-tune".into(), "hq".into(),
+                    "-rc".into(), "constqp".into(), "-qp".into(), "4".into(),
+                ]));
+                list.push(("libx264", vec![
+                    "-c:v".into(), "libx264".into(), "-profile:v".into(), "high".into(),
+                    "-level".into(), h264_level.into(), "-preset".into(), "slow".into(),
+                    "-crf".into(), "6".into(), "-pix_fmt".into(), "yuv420p".into(),
+                ]));
+            }
+            "png_seq" => {
+                let pfmt = if req.ten_bit || is_16bit { "rgb48be" } else { "rgb24" };
+                list.push(("png", vec![
+                    "-c:v".into(), "png".into(), "-pix_fmt".into(), pfmt.into(),
+                    "-compression_level".into(), "3".into(),
+                ]));
+            }
+            _ => {
+                // Default h264_hw: High Profile + yuv420p + Level 5.2/6.0 + constqp 4 + faststart
+                // Guarantees visible Windows File Explorer thumbnails + Media Player + AE compatibility!
+                list.push(("h264_nvenc", vec![
+                    "-c:v".into(), "h264_nvenc".into(), "-profile:v".into(), "high".into(),
+                    "-level".into(), h264_level.into(), "-pix_fmt".into(), "yuv420p".into(),
+                    "-preset".into(), "p7".into(), "-tune".into(), "hq".into(),
+                    "-rc".into(), "constqp".into(), "-qp".into(), "4".into(),
+                ]));
+                list.push(("libx264", vec![
+                    "-c:v".into(), "libx264".into(), "-profile:v".into(), "high".into(),
+                    "-level".into(), h264_level.into(), "-preset".into(), "slow".into(),
+                    "-crf".into(), "6".into(), "-pix_fmt".into(), "yuv420p".into(),
+                ]));
+            }
+        }
+        list
+    };
+
+    let attempts = build_attempts(&req.encoder);
+    let mut encoded_ok = false;
+    let mut last_enc_err = String::new();
+
+    for (enc_name, v_args) in attempts {
+        let mut args: Vec<String> = vec![
+            "-y".into(),
+            "-framerate".into(),
+            fps_rational.clone(),
+            "-i".into(),
+            seq_input.clone(),
+        ];
+
+        let attach_audio = req.keep_audio && !is_seq;
+        if attach_audio {
+            if req.trim_enabled && trim_start_sec_for_audio > 0.0 {
+                args.extend(["-ss".into(), format!("{trim_start_sec_for_audio:.6}")]);
+            }
+            if req.trim_enabled && trim_span_for_audio > 0.0 {
+                args.extend(["-t".into(), format!("{trim_span_for_audio:.6}")]);
+            }
+            args.extend(["-i".into(), req.input_path.clone()]);
+            args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a:0?".into()]);
+        }
+
+        if !is_seq && matches!(req.encoder.as_str(), "h264_hw" | "hevc_hw" | "mov") {
+            args.extend([
+                "-vf".into(),
+                vf_mp4.clone(),
+                "-bf".into(),
+                "0".into(),
+                "-g".into(),
+                "48".into(),
+                "-colorspace".into(),
+                "bt709".into(),
+                "-movflags".into(),
+                "+faststart".into(),
+            ]);
+        } else if !is_seq {
+            args.extend(["-vf".into(), vf_pro_avi.clone()]);
+        }
+
+        args.extend(v_args);
+
+        if attach_audio {
+            if ext == "mov" || ext == "avi" {
+                args.extend(["-c:a".into(), "pcm_s16le".into(), "-shortest".into()]);
+            } else {
+                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "320k".into(), "-shortest".into()]);
+            }
+        }
+
+        if is_seq {
+            args.push(
+                output_target
+                    .join(format!("%08d.{ext}"))
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        } else {
+            args.push(output_target.to_string_lossy().to_string());
+        }
+
+        let (ok_enc, err_enc) = run_command_tracked(&req.id, &ffmpeg, &args).await?;
+        if ok_enc {
+            encoded_ok = true;
+            emit(make_event(
+                &req.id,
+                "running",
+                Some(97.0),
+                Some("Finalizing"),
+                Some(format!("Encoded cleanly with {enc_name}.")),
+            ));
+            break;
+        }
+        last_enc_err = format!("{enc_name}: {err_enc}");
+        emit(make_event(
+            &req.id,
+            "running",
+            Some(90.0),
+            Some("Trying fallback encoder"),
+            Some(format!("{enc_name} unavailable, falling back...")),
+        ));
+    }
+
+    if !encoded_ok {
+        return Err(if last_enc_err.is_empty() {
+            "All video encoders failed.".into()
+        } else {
+            last_enc_err
+        });
+    }
+
+    let out_str = output_target.to_string_lossy().to_string();
+    emit(JobEvent {
+        id: req.id.clone(),
+        kind: "svfi".into(),
+        status: "completed".into(),
+        progress: Some(100.0),
+        stage: Some("Completed".into()),
+        speed: None,
+        eta: None,
+        size_text: None,
+        output_path: Some(out_str.clone()),
+        output_dir: Some(out_dir.to_string_lossy().to_string()),
+        vocals_path: None,
+        instrumental_path: None,
+        extra_json: None,
+        error: None,
+        log_line: Some(format!("Saved -> {out_str}")),
+    });
+
+    Ok(())
+}
+
+pub async fn cancel_svfi_job(id: &str) -> bool {
+    CANCELLED_SVFI.lock().unwrap().insert(id.to_string());
+    let pid = ACTIVE_SVFI_PID.lock().unwrap().remove(id);
+    if let Some(pid) = pid {
+        let _ = Command::new("taskkill")
+            .args(["/pid", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .await;
+        return true;
+    }
+    true
+}
