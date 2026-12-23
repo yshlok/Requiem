@@ -153,18 +153,21 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
     return () => window.removeEventListener('focus', onFocus);
   }, [prefs.clipboardWatch, url]);
 
+  const handlePasteRef = useRef(handlePaste);
+  handlePasteRef.current = handlePaste;
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
         e.preventDefault();
-        void handlePaste();
+        void handlePasteRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, []);
 
   const buildReq = (targetUrl: string, meta?: MediaInspectResult | null): DownloadRequest => ({
     id: `dl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,

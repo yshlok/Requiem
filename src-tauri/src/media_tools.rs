@@ -1,4 +1,4 @@
-use crate::binaries::{get_engine_status, probe_media_file, resolve_binaries, CREATE_NO_WINDOW};
+use crate::binaries::{get_engine_status, kill_process_tree, probe_media_file, resolve_binaries, CREATE_NO_WINDOW};
 use crate::models::{AppSettings, ClipRequest, ConvertRequest, JobEvent};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
@@ -109,7 +109,10 @@ async fn run_ffmpeg_with_progress<F>(
     };
 
     if let Some(pid) = child.id() {
-        ACTIVE_FFMPEG.lock().unwrap().insert(id.clone(), pid);
+        ACTIVE_FFMPEG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), pid);
     }
 
     let stdout = child.stdout.take();
@@ -195,7 +198,11 @@ async fn run_ffmpeg_with_progress<F>(
     }
 
     let status = child.wait().await;
-    let was_tracked = ACTIVE_FFMPEG.lock().unwrap().remove(&id).is_some();
+    let was_tracked = ACTIVE_FFMPEG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
+        .is_some();
 
     if !was_tracked {
         emit(JobEvent {
@@ -371,11 +378,16 @@ where
     }
     args.extend(["-i".into(), req.input_path.clone()]);
 
-    let has_replace_audio = req.audio_mode == "replace"
-        && req.replace_audio_path.as_ref().is_some_and(|p| !p.is_empty());
-    if has_replace_audio {
-        args.extend(["-i".into(), req.replace_audio_path.clone().unwrap()]);
-    }
+    let has_replace_audio = if req.audio_mode == "replace" {
+        if let Some(audio_path) = req.replace_audio_path.as_ref().filter(|p| !p.is_empty()) {
+            args.extend(["-i".into(), audio_path.clone()]);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
 
     if span > 0.0 {
         args.extend(["-t".into(), format!("{span:.3}")]);
@@ -426,13 +438,12 @@ where
 }
 
 pub async fn cancel_ffmpeg_job(id: &str) -> bool {
-    let pid = ACTIVE_FFMPEG.lock().unwrap().remove(id);
+    let pid = ACTIVE_FFMPEG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id);
     if let Some(pid) = pid {
-        let _ = Command::new("taskkill")
-            .args(["/pid", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .await;
+        kill_process_tree(pid).await;
         return true;
     }
     false

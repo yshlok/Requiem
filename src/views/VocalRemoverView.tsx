@@ -210,6 +210,7 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
             {probe && (
               <button
                 type="button"
+                aria-expanded={prefs.showLog}
                 className="rq-btn-ghost"
                 style={{ height: '26px', padding: '0 10px', fontSize: '11.5px' }}
                 onClick={() => void handlePickFile()}
@@ -220,22 +221,24 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
           </div>
 
           {!probe ? (
-            <div
+            <button
+              type="button"
               className={`rq-dropzone ${dragging ? 'dragging' : ''}`}
               style={{ flex: 1 }}
               onClick={() => void handlePickFile()}
             >
-              <Upload size={22} style={{ color: 'var(--ink-secondary)' }} />
+              <Upload size={22} aria-hidden="true" style={{ color: 'var(--ink-secondary)' }} />
               <div style={{ fontSize: '14px', fontWeight: 600 }}>Drop audio or video here</div>
               <div style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
                 MP3, WAV, FLAC, M4A, OGG · MP4, MKV, MOV, WEBM
               </div>
-              <button type="button" className="rq-btn-ghost" style={{ marginTop: '6px' }}>
+              <span className="rq-btn-ghost" style={{ marginTop: '6px', pointerEvents: 'none' }}>
                 Browse File
-              </button>
-            </div>
+              </span>
+            </button>
           ) : (
-            <div
+            <button
+              type="button"
               className={`rq-dropzone ${dragging ? 'dragging' : ''}`}
               style={{
                 minHeight: '132px',
@@ -246,7 +249,7 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
               }}
               onClick={() => void handlePickFile()}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0 }}>
                 <div
                   style={{
                     width: '42px',
@@ -259,7 +262,7 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
                     flexShrink: 0,
                   }}
                 >
-                  {probe.isVideo ? <Film size={18} /> : <FileAudio size={18} />}
+                  {probe.isVideo ? <Film size={18} aria-hidden="true" /> : <FileAudio size={18} aria-hidden="true" />}
                 </div>
                 <div style={{ minWidth: 0 }}>
                   <div
@@ -285,7 +288,7 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
                 <span className="rq-meta-badge">{probe.channels}ch</span>
                 <span className="rq-meta-badge">{formatMb(probe.sizeBytes)}</span>
               </div>
-            </div>
+            </button>
           )}
 
           {/* Worker Telemetry Well */}
@@ -339,6 +342,7 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
 
               <button
                 type="button"
+                aria-expanded={prefs.showLog}
                 className="rq-btn-ghost"
                 style={{ height: '28px', fontSize: '11.5px', color: 'var(--ink-secondary)' }}
                 onClick={() => updatePrefs({ showLog: !prefs.showLog })}
@@ -391,6 +395,7 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
                   <button
                     key={m.id}
                     type="button"
+                    aria-pressed={active}
                     className={`rq-model-item ${active ? 'active' : ''}`}
                     onClick={() => updatePrefs({ model: m.id })}
                   >
@@ -498,6 +503,7 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
               </button>
               <button
                 type="button"
+                aria-expanded={prefs.showLog}
                 className="rq-btn-ghost"
                 style={{ flex: 1 }}
                 onClick={() => void requiemApi.fs.openFolder(settings.separationDir)}

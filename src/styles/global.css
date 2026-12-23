@@ -117,6 +117,18 @@ button:disabled {
 
 .rq-control:focus-visible,
 .rq-btn-cta:focus-visible,
+.rq-btn-ghost:focus-visible,
+.rq-chip:focus-visible,
+.rq-option-pill:focus-visible,
+.rq-switch:focus-visible,
+.rq-seg-btn:focus-visible,
+.rq-dropzone:focus-visible,
+.rq-model-item:focus-visible,
+.rq-mini-btn:focus-visible,
+.rq-accordion-trigger:focus-visible,
+.rq-win-btn:focus-visible,
+input[type='range'].rq-slider:focus-visible,
+.rq-svfi-folder-row:focus-visible,
 .rq-input:focus-visible,
 .rq-nav-item:focus-visible {
   box-shadow: 0 0 0 2px var(--bg-shell), 0 0 0 4px var(--focus-ring);
@@ -1091,6 +1103,7 @@ button:disabled {
 
 /* Dropzone */
 .rq-dropzone {
+  width: 100%;
   background-color: var(--bg-control);
   border-radius: var(--radius-control);
   min-height: 220px;

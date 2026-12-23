@@ -1,4 +1,4 @@
-use crate::binaries::{get_engine_root, resolve_binaries, CREATE_NO_WINDOW};
+use crate::binaries::{get_engine_root, kill_process_tree, resolve_binaries, CREATE_NO_WINDOW};
 use crate::models::{
     AnalyzerRequest, AppSettings, AutoCutRequest, BgRemoverRequest, CaptionsRequest, JobEvent,
     VoiceProfile, VoiceStudioRequest,
@@ -97,7 +97,10 @@ async fn run_studio_python_job<F>(
     };
 
     if let Some(pid) = child.id() {
-        ACTIVE_STUDIO_JOBS.lock().unwrap().insert(id.clone(), pid);
+        ACTIVE_STUDIO_JOBS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), pid);
     }
 
     let stdout = child.stdout.take();
@@ -182,7 +185,11 @@ async fn run_studio_python_job<F>(
     }
 
     let _ = child.wait().await;
-    let was_tracked = ACTIVE_STUDIO_JOBS.lock().unwrap().remove(&id).is_some();
+    let was_tracked = ACTIVE_STUDIO_JOBS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
+        .is_some();
 
     if !was_tracked {
         let mut ev = make_event(id, kind, "cancelled");
@@ -463,13 +470,12 @@ where
 }
 
 pub async fn cancel_studio_job(id: &str) -> bool {
-    let pid = ACTIVE_STUDIO_JOBS.lock().unwrap().remove(id);
+    let pid = ACTIVE_STUDIO_JOBS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id);
     if let Some(pid) = pid {
-        let _ = Command::new("taskkill")
-            .args(["/pid", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .await;
+        kill_process_tree(pid).await;
         return true;
     }
     false
@@ -492,7 +498,7 @@ pub fn list_voice_profiles() -> Vec<VoiceProfile> {
             }
         }
     }
-    out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
     out
 }
 

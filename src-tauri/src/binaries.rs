@@ -14,7 +14,6 @@ pub struct BinaryPaths {
     pub python: Option<PathBuf>,
     pub node: Option<PathBuf>,
     pub flow_exe: Option<PathBuf>,
-    pub rife_models_dir: Option<PathBuf>,
     pub rife_model_dirs: Vec<PathBuf>,
     pub text_remove_script: PathBuf,
     pub worker_script: PathBuf,
@@ -127,7 +126,6 @@ pub async fn resolve_binaries() -> BinaryPaths {
     .into_iter()
     .filter(|p| p.exists())
     .collect();
-    let rife_models_dir = rife_model_dirs.first().cloned();
 
     let text_remove_script = engine_root.join("worker_text_remove.py");
     let worker_script = engine_root.join("worker_separate.py");
@@ -139,7 +137,6 @@ pub async fn resolve_binaries() -> BinaryPaths {
         python,
         node,
         flow_exe,
-        rife_models_dir,
         rife_model_dirs,
         text_remove_script,
         worker_script,
@@ -476,4 +473,13 @@ pub async fn probe_media_file(file_path: String) -> Result<MediaProbeResult, Str
         codec: ext.trim_start_matches('.').to_uppercase(),
         size_bytes: meta.len(),
     })
+}
+
+/// Terminates a spawned process and all of its child processes on Windows.
+pub async fn kill_process_tree(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/pid", &pid.to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .await;
 }

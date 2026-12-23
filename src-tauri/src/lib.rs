@@ -25,10 +25,17 @@ static ACTIVE_PROGRESS: Lazy<Mutex<HashMap<String, f64>>> =
 static SETTINGS_STATE: Lazy<Mutex<AppSettings>> =
     Lazy::new(|| Mutex::new(settings::load_settings()));
 
+fn settings_snapshot() -> AppSettings {
+    SETTINGS_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 fn emit_job(app: &AppHandle, ev: JobEvent) {
     if let Some(win) = app.get_webview_window("main") {
         {
-            let mut map = ACTIVE_PROGRESS.lock().unwrap();
+            let mut map = ACTIVE_PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
             if ev.status == "running" {
                 if let Some(p) = ev.progress {
                     map.insert(ev.id.clone(), p / 100.0);
@@ -82,13 +89,13 @@ fn win_is_maximized(window: Window) -> bool {
 
 #[tauri::command]
 fn get_settings() -> AppSettings {
-    SETTINGS_STATE.lock().unwrap().clone()
+    settings_snapshot()
 }
 
 #[tauri::command]
 fn save_settings_cmd(next: AppSettings) -> AppSettings {
     let saved = settings::save_settings(next);
-    *SETTINGS_STATE.lock().unwrap() = saved.clone();
+    *SETTINGS_STATE.lock().unwrap_or_else(|e| e.into_inner()) = saved.clone();
     saved
 }
 
@@ -232,7 +239,7 @@ fn reveal_file_cmd(file_path: String) {
 
 #[tauri::command]
 fn start_download_cmd(app: AppHandle, req: DownloadRequest) {
-    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    let cfg = settings_snapshot();
     tokio::spawn(async move {
         let app_clone = app.clone();
         downloader::run_download_job(req, cfg.clone(), move |ev| {
@@ -256,7 +263,7 @@ async fn cancel_download_cmd(id: String) -> bool {
 
 #[tauri::command]
 fn start_separation_cmd(app: AppHandle, req: SeparationRequest) {
-    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    let cfg = settings_snapshot();
     tokio::spawn(async move {
         let app_clone = app.clone();
         separator::run_separation_job(req, cfg, move |ev| {
@@ -273,7 +280,7 @@ async fn cancel_separation_cmd(id: String) -> bool {
 
 #[tauri::command]
 fn start_convert_cmd(app: AppHandle, req: ConvertRequest) {
-    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    let cfg = settings_snapshot();
     tokio::spawn(async move {
         let app_clone = app.clone();
         media_tools::run_convert_job(req, cfg, move |ev| {
@@ -285,7 +292,7 @@ fn start_convert_cmd(app: AppHandle, req: ConvertRequest) {
 
 #[tauri::command]
 fn start_clip_cmd(app: AppHandle, req: ClipRequest) {
-    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    let cfg = settings_snapshot();
     tokio::spawn(async move {
         let app_clone = app.clone();
         media_tools::run_clip_job(req, cfg, move |ev| {
@@ -302,7 +309,7 @@ async fn cancel_ffmpeg_cmd(id: String) -> bool {
 
 #[tauri::command]
 fn start_voice_cmd(app: AppHandle, req: VoiceStudioRequest) {
-    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    let cfg = settings_snapshot();
     tokio::spawn(async move {
         let app_clone = app.clone();
         studio_tools::run_voice_job(req, cfg, move |ev| {
@@ -314,7 +321,7 @@ fn start_voice_cmd(app: AppHandle, req: VoiceStudioRequest) {
 
 #[tauri::command]
 fn start_captions_cmd(app: AppHandle, req: CaptionsRequest) {
-    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    let cfg = settings_snapshot();
     tokio::spawn(async move {
         let app_clone = app.clone();
         studio_tools::run_captions_job(req, cfg, move |ev| {
@@ -326,7 +333,7 @@ fn start_captions_cmd(app: AppHandle, req: CaptionsRequest) {
 
 #[tauri::command]
 fn start_analyze_cmd(app: AppHandle, req: AnalyzerRequest) {
-    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    let cfg = settings_snapshot();
     tokio::spawn(async move {
         let app_clone = app.clone();
         studio_tools::run_analyze_job(req, cfg, move |ev| {
@@ -338,7 +345,7 @@ fn start_analyze_cmd(app: AppHandle, req: AnalyzerRequest) {
 
 #[tauri::command]
 fn start_bgremove_cmd(app: AppHandle, req: BgRemoverRequest) {
-    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    let cfg = settings_snapshot();
     tokio::spawn(async move {
         let app_clone = app.clone();
         studio_tools::run_bgremove_job(req, cfg, move |ev| {
@@ -350,7 +357,7 @@ fn start_bgremove_cmd(app: AppHandle, req: BgRemoverRequest) {
 
 #[tauri::command]
 fn start_autocut_cmd(app: AppHandle, req: AutoCutRequest) {
-    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    let cfg = settings_snapshot();
     tokio::spawn(async move {
         let app_clone = app.clone();
         studio_tools::run_autocut_job(req, cfg, move |ev| {
@@ -367,7 +374,7 @@ async fn cancel_studio_cmd(id: String) -> bool {
 
 #[tauri::command]
 fn start_svfi_cmd(app: AppHandle, req: SvfiRequest) {
-    let cfg = SETTINGS_STATE.lock().unwrap().clone();
+    let cfg = settings_snapshot();
     tokio::spawn(async move {
         let app_clone = app.clone();
         svfi::run_svfi_job(req, cfg, move |ev| {

@@ -1,4 +1,4 @@
-use crate::binaries::{resolve_binaries, CREATE_NO_WINDOW};
+use crate::binaries::{kill_process_tree, resolve_binaries, CREATE_NO_WINDOW};
 use crate::models::{AppSettings, DownloadRequest, JobEvent, MediaInspectResult};
 use once_cell::sync::Lazy;
 use serde_json::Value;
@@ -377,7 +377,10 @@ where
     };
 
     if let Some(pid) = child.id() {
-        ACTIVE_DOWNLOADS.lock().unwrap().insert(req.id.clone(), pid);
+        ACTIVE_DOWNLOADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req.id.clone(), pid);
     }
 
     let stdout = child.stdout.take();
@@ -604,7 +607,11 @@ where
     }
 
     let status = child.wait().await;
-    let was_tracked = ACTIVE_DOWNLOADS.lock().unwrap().remove(&req.id).is_some();
+    let was_tracked = ACTIVE_DOWNLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&req.id)
+        .is_some();
 
     if !was_tracked {
         emit(JobEvent {
@@ -677,13 +684,12 @@ where
 }
 
 pub async fn cancel_download_job(id: &str) -> bool {
-    let pid = ACTIVE_DOWNLOADS.lock().unwrap().remove(id);
+    let pid = ACTIVE_DOWNLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id);
     if let Some(pid) = pid {
-        let _ = Command::new("taskkill")
-            .args(["/pid", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .await;
+        kill_process_tree(pid).await;
         return true;
     }
     false

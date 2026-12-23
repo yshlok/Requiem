@@ -197,3 +197,31 @@ pub fn save_history(jobs: Vec<QueueJob>) {
         let _ = std::fs::write(history_path(), json);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_defaults_preserves_user_fields_and_adds_new_keys() {
+        let mut user_val = serde_json::json!({
+            "svfiDir": "D:\\Custom\\SVFI",
+            "uiPreferences": {
+                "activeView": "svfi",
+                "svfi": {
+                    "factor": 8
+                }
+            }
+        });
+        let def_val = serde_json::to_value(default_settings()).expect("serialize default settings");
+        merge_defaults(&mut user_val, &def_val);
+
+        let parsed: AppSettings =
+            serde_json::from_value(user_val).expect("deserialize merged settings");
+        assert_eq!(parsed.svfi_dir, "D:\\Custom\\SVFI");
+        assert_eq!(parsed.ui_preferences.active_view, "svfi");
+        assert_eq!(parsed.ui_preferences.svfi.factor, 8);
+        assert_eq!(parsed.ui_preferences.svfi.model, "rife-v4.26");
+        assert!(parsed.ui_preferences.svfi.detail_enhance);
+    }
+}

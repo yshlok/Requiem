@@ -110,7 +110,7 @@ function computeNtscOutputFps(srcFps: number, factor: number): number {
   const bases = [24, 30, 48, 60, 90, 120, 240];
   for (const b of bases) {
     const ntsc = (b * 1000) / 1001;
-    if (Math.abs(srcFps - ntsc) < 0.06) {
+    if (Math.abs(srcFps - ntsc) < b * 0.0004) {
       return (b * 1000 * factor) / 1001;
     }
   }
@@ -382,13 +382,14 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                       <button
                         type="button"
                         className="rq-btn-ghost"
+                        aria-label="Clear clip"
                         title="Clear clip"
                         onClick={() => {
                           setProbe(null);
                           setPreviewUrl('');
                         }}
                       >
-                        <X size={13} />
+                        <X size={13} aria-hidden="true" />
                       </button>
                     )}
                   </>
@@ -403,19 +404,20 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
 
             {sourceMode === 'single' ? (
               !probe ? (
-                <div
+                <button
+                  type="button"
                   className={`rq-dropzone ${dragging ? 'dragging' : ''}`}
                   style={{ aspectRatio: '16 / 9', minHeight: '220px' }}
                   onClick={() => void handleBrowseFile()}
                 >
-                  <Upload size={26} style={{ color: 'var(--ink-secondary)' }} />
+                  <Upload size={26} aria-hidden="true" style={{ color: 'var(--ink-secondary)' }} />
                   <div style={{ fontSize: '14px', fontWeight: 500 }}>
                     {probing ? 'Reading video stream...' : 'Drop a video clip or click to browse'}
                   </div>
                   <div style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
                     MP4 · MOV · MKV · AVI · WEBM
                   </div>
-                </div>
+                </button>
               ) : (
                 <>
                   <div className="rq-preview-stage">
@@ -465,19 +467,20 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                 </>
               )
             ) : !folderPath ? (
-              <div
+              <button
+                type="button"
                 className={`rq-dropzone ${dragging ? 'dragging' : ''}`}
                 style={{ aspectRatio: '16 / 9', minHeight: '220px' }}
                 onClick={() => void handleBrowseFolder()}
               >
-                <FolderPlus size={26} style={{ color: 'var(--ink-secondary)' }} />
+                <FolderPlus size={26} aria-hidden="true" style={{ color: 'var(--ink-secondary)' }} />
                 <div style={{ fontSize: '14px', fontWeight: 500 }}>
                   Drop a folder or click to select clips directory
                 </div>
                 <div style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
                   Interpolates every clip in the folder sequentially with SVFI naming
                 </div>
-              </div>
+              </button>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 <div
@@ -527,6 +530,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                         <button
                           key={fp}
                           type="button"
+                          className="rq-svfi-folder-row"
                           onClick={() => setPreviewUrl(url)}
                           style={{
                             display: 'flex',
@@ -656,6 +660,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                 <div>
                   <button
                     type="button"
+                    aria-expanded={showLog}
                     className="rq-accordion-trigger"
                     onClick={() => {
                       const next = !showLog;
@@ -694,6 +699,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                 <button
                   key={m.id}
                   type="button"
+                  aria-pressed={activeModel === m.id}
                   className={`rq-chip ${activeModel === m.id ? 'active' : ''}`}
                   onClick={() => patchSvfi({ model: m.id })}
                 >
@@ -719,6 +725,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                 <button
                   key={f}
                   type="button"
+                  aria-pressed={prefs.factor === f}
                   className={`rq-chip ${prefs.factor === f ? 'active' : ''}`}
                   onClick={() => patchSvfi({ factor: f })}
                 >
@@ -741,6 +748,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                 <button
                   key={enc.value}
                   type="button"
+                  aria-pressed={activeEncoder === enc.value}
                   className={`rq-chip ${activeEncoder === enc.value ? 'active' : ''}`}
                   onClick={() => patchSvfi({ encoder: enc.value })}
                 >
@@ -784,6 +792,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '6px' }}>
               <button
                 type="button"
+                aria-pressed={prefs.sceneGuard}
                 className={`rq-option-pill ${prefs.sceneGuard ? 'on' : ''}`}
                 title="Prevents morphing/warping across hard scene edits"
                 onClick={() => patchSvfi({ sceneGuard: !prefs.sceneGuard })}
@@ -794,6 +803,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
 
               <button
                 type="button"
+                aria-pressed={prefs.temporalTta}
                 className={`rq-option-pill ${prefs.temporalTta ? 'on' : ''}`}
                 title="Temporal TTA (-z) checks forward & backward motion for cleaner flow"
                 onClick={() => patchSvfi({ temporalTta: !prefs.temporalTta })}
@@ -804,6 +814,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
 
               <button
                 type="button"
+                aria-pressed={prefs.detailEnhance}
                 className={`rq-option-pill ${prefs.detailEnhance ? 'on' : ''}`}
                 title="Cleans compression noise before RIFE & applies CAS edge sharpening"
                 onClick={() => patchSvfi({ detailEnhance: !prefs.detailEnhance, deblock: !prefs.detailEnhance, casSharpen: !prefs.detailEnhance })}
@@ -814,6 +825,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
 
               <button
                 type="button"
+                aria-pressed={prefs.keepAudio}
                 className={`rq-option-pill ${prefs.keepAudio ? 'on' : ''}`}
                 title="Preserves audio track in output container"
                 onClick={() => patchSvfi({ keepAudio: !prefs.keepAudio })}
@@ -852,6 +864,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
             <div>
               <button
                 type="button"
+                aria-expanded={advancedOpen}
                 className="rq-accordion-trigger"
                 onClick={() => setAdvancedOpen((v) => !v)}
               >
@@ -884,6 +897,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '6px' }}>
                     <button
                       type="button"
+                      aria-pressed={prefs.spatialTta}
                       className={`rq-option-pill ${prefs.spatialTta ? 'on' : ''}`}
                       onClick={() => patchSvfi({ spatialTta: !prefs.spatialTta })}
                     >
@@ -892,6 +906,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                     </button>
                     <button
                       type="button"
+                      aria-pressed={prefs.tenBit}
                       className={`rq-option-pill ${prefs.tenBit ? 'on' : ''}`}
                       onClick={() => patchSvfi({ tenBit: !prefs.tenBit })}
                     >

@@ -1,4 +1,4 @@
-use crate::binaries::{probe_media_file, resolve_binaries, CREATE_NO_WINDOW};
+use crate::binaries::{kill_process_tree, probe_media_file, resolve_binaries, CREATE_NO_WINDOW};
 use crate::models::{AppSettings, JobEvent, SvfiRequest};
 use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet};
@@ -49,7 +49,8 @@ fn normalize_ntsc_fps(raw_fps: f64, factor: u32, safe_fps_cap: bool) -> (String,
     let ntsc_bases = [24.0_f64, 30.0, 48.0, 60.0, 90.0, 120.0, 240.0];
     for base in ntsc_bases {
         let ntsc = base * 1000.0 / 1001.0;
-        if (raw_fps - ntsc).abs() < 0.06 {
+        // 0.0004 * base separates true N*1000/1001 NTSC (~0.1% offset) from exact integer N.000 fps.
+        if (raw_fps - ntsc).abs() < base * 0.0004 {
             let num = (base as u64) * 1000 * (factor as u64);
             let den = 1001_u64;
             let out_fps = (num as f64) / (den as f64);
@@ -184,7 +185,11 @@ async fn run_command_tracked(
     exe: &Path,
     args: &[String],
 ) -> Result<(bool, String), String> {
-    if CANCELLED_SVFI.lock().unwrap().contains(job_id) {
+    if CANCELLED_SVFI
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(job_id)
+    {
         return Err("Cancelled by user.".into());
     }
     let mut cmd = Command::new(exe);
@@ -195,13 +200,23 @@ async fn run_command_tracked(
 
     let child = cmd.spawn().map_err(|e| e.to_string())?;
     if let Some(pid) = child.id() {
-        ACTIVE_SVFI_PID.lock().unwrap().insert(job_id.to_string(), pid);
+        ACTIVE_SVFI_PID
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(job_id.to_string(), pid);
     }
 
     let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
-    ACTIVE_SVFI_PID.lock().unwrap().remove(job_id);
+    ACTIVE_SVFI_PID
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(job_id);
 
-    if CANCELLED_SVFI.lock().unwrap().contains(job_id) {
+    if CANCELLED_SVFI
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(job_id)
+    {
         return Err("Cancelled by user.".into());
     }
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -235,7 +250,11 @@ async fn fast_pts_seek_seconds(
         "pipe:1".into(),
     ];
 
-    if CANCELLED_SVFI.lock().unwrap().contains(job_id) {
+    if CANCELLED_SVFI
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(job_id)
+    {
         return None;
     }
 
@@ -317,7 +336,11 @@ async fn scan_frames_64x40(
         "pipe:1".into(),
     ];
 
-    if CANCELLED_SVFI.lock().unwrap().contains(job_id) {
+    if CANCELLED_SVFI
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(job_id)
+    {
         return Err("Cancelled by user.".into());
     }
 
@@ -342,7 +365,7 @@ async fn scan_frames_64x40(
 
     let compute_hist = |frame: &[u8]| -> [f64; 64] {
         let mut hist = [0.0_f64; 64];
-        for px in frame.chunks_exact(3) {
+        for px in frame.as_chunks::<3>().0 {
             let r = (px[0] >> 6) as usize;
             let g = (px[1] >> 6) as usize;
             let b = (px[2] >> 6) as usize;
@@ -365,7 +388,7 @@ async fn scan_frames_64x40(
 
         let mut abs_sum: u64 = 0;
         let mut changed_px: usize = 0;
-        for (p0, p1) in prev.chunks_exact(3).zip(cur.chunks_exact(3)) {
+        for (p0, p1) in prev.as_chunks::<3>().0.iter().zip(cur.as_chunks::<3>().0.iter()) {
             let dr = (p1[0] as i32 - p0[0] as i32).unsigned_abs();
             let dg = (p1[1] as i32 - p0[1] as i32).unsigned_abs();
             let db = (p1[2] as i32 - p0[2] as i32).unsigned_abs();
@@ -457,7 +480,11 @@ where
 
     let _queue_guard = SVFI_QUEUE_LOCK.lock().await;
 
-    if CANCELLED_SVFI.lock().unwrap().remove(&req.id) {
+    if CANCELLED_SVFI
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&req.id)
+    {
         emit(make_event(
             &req.id,
             "cancelled",
@@ -469,8 +496,14 @@ where
     }
 
     let result = run_svfi_inner(&req, &settings, &emit).await;
-    CANCELLED_SVFI.lock().unwrap().remove(&req.id);
-    ACTIVE_SVFI_PID.lock().unwrap().remove(&req.id);
+    CANCELLED_SVFI
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&req.id);
+    ACTIVE_SVFI_PID
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&req.id);
 
     if let Err(err_msg) = result {
         if err_msg.contains("Cancelled by user") {
@@ -748,7 +781,10 @@ where
             .spawn()
             .map_err(|e| format!("Failed to start caption remover: {e}"))?;
         if let Some(pid) = tr_child.id() {
-            ACTIVE_SVFI_PID.lock().unwrap().insert(req.id.clone(), pid);
+            ACTIVE_SVFI_PID
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(req.id.clone(), pid);
         }
 
         let tr_stdout = tr_child.stdout.take();
@@ -767,7 +803,11 @@ where
         if let Some(out) = tr_stdout {
             let mut r = BufReader::new(out).lines();
             while let Ok(Some(line)) = r.next_line().await {
-                if CANCELLED_SVFI.lock().unwrap().contains(&req.id) {
+                if CANCELLED_SVFI
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&req.id)
+                {
                     let _ = cancel_svfi_job(&req.id).await;
                     return Err("Cancelled by user.".into());
                 }
@@ -792,9 +832,16 @@ where
         }
 
         let status = tr_child.wait().await.map_err(|e| e.to_string())?;
-        ACTIVE_SVFI_PID.lock().unwrap().remove(&req.id);
+        ACTIVE_SVFI_PID
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&req.id);
         let err_lines = err_fut.await.unwrap_or_default();
-        if CANCELLED_SVFI.lock().unwrap().contains(&req.id) {
+        if CANCELLED_SVFI
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&req.id)
+        {
             return Err("Cancelled by user.".into());
         }
         if !status.success() {
@@ -1006,7 +1053,10 @@ where
         .spawn()
         .map_err(|e| format!("Failed to spawn flow.exe: {e}"))?;
     if let Some(pid) = rife_child.id() {
-        ACTIVE_SVFI_PID.lock().unwrap().insert(req.id.clone(), pid);
+        ACTIVE_SVFI_PID
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req.id.clone(), pid);
     }
 
     let rife_stderr = rife_child.stderr.take();
@@ -1022,12 +1072,19 @@ where
     });
 
     loop {
-        if CANCELLED_SVFI.lock().unwrap().contains(&req.id) {
+        if CANCELLED_SVFI
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&req.id)
+        {
             let _ = cancel_svfi_job(&req.id).await;
             return Err("Cancelled by user.".into());
         }
         if let Ok(Some(status)) = rife_child.try_wait() {
-            ACTIVE_SVFI_PID.lock().unwrap().remove(&req.id);
+            ACTIVE_SVFI_PID
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req.id);
             let err_lines = stderr_task.await.unwrap_or_default();
             if !status.success() {
                 let tail = err_lines
@@ -1171,7 +1228,10 @@ where
 
     if !has_exact_lookahead {
         out_seq_idx += 1;
-        let last_raw = &raw_frames[span_maps.last().unwrap().raw_anchor_idx];
+        let last_span = span_maps
+            .last()
+            .ok_or_else(|| "Missing anchor frame mapping.".to_string())?;
+        let last_raw = &raw_frames[last_span.raw_anchor_idx];
         let dst = final_seq_dir.join(format!("{out_seq_idx:08}.png"));
         copy_or_link(last_raw, &dst).map_err(|e| e.to_string())?;
     }
@@ -1436,15 +1496,97 @@ where
 }
 
 pub async fn cancel_svfi_job(id: &str) -> bool {
-    CANCELLED_SVFI.lock().unwrap().insert(id.to_string());
-    let pid = ACTIVE_SVFI_PID.lock().unwrap().remove(id);
+    CANCELLED_SVFI
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.to_string());
+    let pid = ACTIVE_SVFI_PID
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id);
     if let Some(pid) = pid {
-        let _ = Command::new("taskkill")
-            .args(["/pid", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .await;
-        return true;
+        kill_process_tree(pid).await;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_req() -> SvfiRequest {
+        SvfiRequest {
+            id: "test".into(),
+            input_path: "input.mp4".into(),
+            clip_name: "clip".into(),
+            model: "rife-v4.26".into(),
+            fps_mode: "multiplier".into(),
+            factor: 4,
+            target_fps: 240.0,
+            encoder: "h264_hw".into(),
+            ten_bit: false,
+            scene_guard: true,
+            scene_sensitivity: "balanced".into(),
+            dedup_enabled: false,
+            dedup_threshold: 1.5,
+            flow_scale: "auto".into(),
+            temporal_tta: true,
+            spatial_tta: false,
+            deblock: true,
+            cas_sharpen: true,
+            detail_enhance: true,
+            remove_captions: false,
+            keep_audio: true,
+            safe_fps_cap: false,
+            trim_enabled: false,
+            trim_start: "00:00".into(),
+            trim_end: "00:10".into(),
+            output_dir: None,
+        }
+    }
+
+    #[test]
+    fn sanitize_filename_strips_invalid_windows_chars() {
+        assert_eq!(sanitize_filename(" ..clip<1>:test*?. "), "clip_1__test__");
+        assert_eq!(sanitize_filename("   ...  "), "clip");
+    }
+
+    #[test]
+    fn format_fps_label_rounds_cleanly_to_three_decimals() {
+        assert_eq!(format_fps_label(240.0), "240");
+        assert_eq!(format_fps_label(239.760239), "239.76");
+        assert_eq!(format_fps_label(95.904096), "95.904");
+    }
+
+    #[test]
+    fn normalize_ntsc_preserves_exact_1001_denominator_without_corrupting_integers() {
+        let (rat_24, fps_24) = normalize_ntsc_fps(23.9760239, 4, false);
+        assert_eq!(rat_24, "96000/1001");
+        assert!((fps_24 - 95.904096).abs() < 0.001);
+
+        let (_rat_exact24, fps_exact24) = normalize_ntsc_fps(24.0, 4, false);
+        assert!((fps_exact24 - 96.0).abs() < 0.001);
+
+        let (rat_60, fps_60) = normalize_ntsc_fps(59.9400599, 8, false);
+        assert_eq!(rat_60, "480000/1001");
+        assert!((fps_60 - 479.52048).abs() < 0.001);
+    }
+
+    #[test]
+    fn parse_ts_supports_seconds_mmss_and_hhmmss() {
+        assert_eq!(parse_ts("12.5"), 12.5);
+        assert_eq!(parse_ts("02:15"), 135.0);
+        assert_eq!(parse_ts("01:02:03"), 3723.0);
+    }
+
+    #[test]
+    fn compute_effective_factor_clamps_to_multiplier_range() {
+        let mut req = sample_req();
+        req.factor = 8;
+        let (factor, rat, fps, filter) = compute_effective_factor_and_fps(60.0, &req);
+        assert_eq!(factor, 8);
+        assert!(filter.is_none());
+        assert!((fps - 480.0).abs() < 0.01);
+        assert!(rat.starts_with("480"));
+    }
 }
