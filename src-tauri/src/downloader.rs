@@ -694,3 +694,28 @@ pub async fn cancel_download_job(id: &str) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_mode_detects_audio_quality_and_audio_formats() {
+        assert!(is_audio_request("audio", "mp4"));
+        assert!(is_audio_request("lossless", "wav"));
+        assert!(is_audio_request("1080", "mp3"));
+        assert!(!is_audio_request("1080", "mp4"));
+    }
+
+    #[test]
+    fn format_helpers_handle_invalid_and_valid_values() {
+        assert_eq!(format_duration(None), "--:--");
+        assert_eq!(format_duration(Some(0.0)), "--:--");
+        assert_eq!(format_duration(Some(125.0)), "02:05");
+        assert_eq!(format_duration(Some(3661.0)), "1:01:01");
+        assert_eq!(format_bytes_human(512.0 * 1024.0), "512 KB");
+        assert_eq!(format_speed_human(2.5 * 1024.0 * 1024.0), "2.5 MB/s");
+        assert_eq!(height_cap("1440"), Some(1440));
+        assert_eq!(height_cap("lossless"), None);
+    }
+}

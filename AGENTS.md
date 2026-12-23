@@ -20,6 +20,7 @@ Read this file before modifying **Requiem**. It captures the user's explicit pro
 3. **SVFI Output Naming & Zero Dead Tail:** Output filenames must follow `<clipName>-<factor>x-SVFI-<targetFps>fps.<ext>` (cleanly rounded FPS up to 3 decimals, sanitized Windows characters, ` (2)`/` (3)` collision suffix) and preserve exact NTSC cadence (`N * 1000 / 1001`). Never pad duplicate frames at the end of a clip.
 4. **Separate Persistent State:** Preserve independent output folders per tool/media type (`videoDownloadDir` vs `audioDownloadDir`, `svfiDir`, `separationDir`) and restore UI options across restarts (never restoring pasted links or imported file paths).
 5. **Caption/Watermark Removal (`worker_text_remove.py`):** Keep it toggleable (`removeCaptions`, OFF by default), run **before** RIFE interpolation, and composite strictly inside local feathered LaMa masks so non-text video pixels stay bit-exact untouched.
+6. **Async Task Spawning in Tauri Commands:** Synchronous `#[tauri::command]` handlers in `src-tauri/src/lib.rs` run outside a Tokio reactor; ALWAYS spawn background jobs with `tauri::async_runtime::spawn(...)`, never bare `tokio::spawn(...)`.
 
 ---
 
