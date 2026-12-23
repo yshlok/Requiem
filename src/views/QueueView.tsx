@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import {
   AudioLines,
   Check,
+  Clock,
   FolderOpen,
   Play,
   Sparkles,
@@ -10,19 +11,31 @@ import {
 } from 'lucide-react';
 import { requiemApi } from '../api/tauri';
 import { SegmentedControl } from '../components/SegmentedControl';
-import type { QueueFilter, QueueJob } from '../types/requiem';
+import type { DownloadFormat, QueueFilter, QueueJob } from '../types/requiem';
 
 interface QueueViewProps {
   jobs: QueueJob[];
   filter: QueueFilter;
   onChangeFilter: (next: QueueFilter) => void;
   onCancelJob: (job: QueueJob) => void;
+  onUpdateQueuedDownloadFormat?: (id: string, format: DownloadFormat) => void;
   onRemoveJob: (id: string) => void;
   onClearCompleted: () => void;
   onSendToVocalRemover: (filePath: string) => void;
   onSendToSvfi: (filePath: string) => void;
   onLoadStemsInPlayer: (job: QueueJob) => void;
 }
+
+const QUEUED_DL_FORMATS: DownloadFormat[] = [
+  'mp4',
+  'mov',
+  'mkv',
+  'webm',
+  'wav',
+  'flac',
+  'm4a',
+  'mp3',
+];
 
 const FILTERS: Array<{ value: QueueFilter; label: string }> = [
   { value: 'all', label: 'All' },
@@ -38,6 +51,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
   filter,
   onChangeFilter,
   onCancelJob,
+  onUpdateQueuedDownloadFormat,
   onRemoveJob,
   onClearCompleted,
   onSendToVocalRemover,
@@ -153,6 +167,11 @@ export const QueueView: React.FC<QueueViewProps> = ({
                   >
                     {job.title}
                   </span>
+                  {job.status === 'queued' && (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11.5px', color: 'var(--ink-secondary)', flexShrink: 0 }}>
+                      <Clock size={12} /> Queued
+                    </span>
+                  )}
                   {job.status === 'completed' && (
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11.5px', color: 'var(--ink-secondary)', flexShrink: 0 }}>
                       <Check size={12} /> Done
@@ -195,7 +214,33 @@ export const QueueView: React.FC<QueueViewProps> = ({
               </div>
 
               <div className="rq-queue-actions">
-                {job.status === 'running' ? (
+                {job.status === 'queued' && job.kind === 'download' && onUpdateQueuedDownloadFormat && (
+                  <select
+                    value={job.downloadFormat || 'mp4'}
+                    onChange={(e) =>
+                      onUpdateQueuedDownloadFormat(job.id, e.target.value as DownloadFormat)
+                    }
+                    aria-label="Queued format"
+                    className="mono"
+                    style={{
+                      height: '32px',
+                      borderRadius: '8px',
+                      backgroundColor: 'var(--bg-control)',
+                      color: 'var(--ink-primary)',
+                      padding: '0 10px',
+                      fontSize: '11.5px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {QUEUED_DL_FORMATS.map((fmt) => (
+                      <option key={fmt} value={fmt}>
+                        {fmt.toUpperCase()}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {job.status === 'running' || job.status === 'queued' ? (
                   <button type="button" className="rq-btn-ghost" onClick={() => onCancelJob(job)}>
                     <Square size={13} />
                     <span>Cancel</span>
@@ -243,10 +288,10 @@ export const QueueView: React.FC<QueueViewProps> = ({
                         style={{ padding: '0 10px' }}
                         onClick={() =>
                           job.outputPath
-                            ? void requiemApi.fs.revealFile(job.outputPath)
+                            ? void requiemApi.fs.revealFile(job.outputPath, job.outputDir)
                             : void requiemApi.fs.openFolder(job.outputDir!)
                         }
-                        title="Reveal in Folder"
+                        title="Open Folder / Reveal File"
                       >
                         <FolderOpen size={14} />
                       </button>

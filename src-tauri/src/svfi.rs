@@ -453,16 +453,8 @@ fn make_event(
         status: status.to_string(),
         progress,
         stage: stage.map(str::to_string),
-        speed: None,
-        eta: None,
-        size_text: None,
-        output_path: None,
-        output_dir: None,
-        vocals_path: None,
-        instrumental_path: None,
-        extra_json: None,
-        error: None,
         log_line: log,
+        ..Default::default()
     }
 }
 
@@ -531,6 +523,7 @@ where
                 extra_json: None,
                 error: Some(err_msg.clone()),
                 log_line: Some(format!("ERROR: {err_msg}")),
+                ..Default::default()
             });
         }
     }
@@ -1490,6 +1483,7 @@ where
         extra_json: None,
         error: None,
         log_line: Some(format!("Saved -> {out_str}")),
+        ..Default::default()
     });
 
     Ok(())

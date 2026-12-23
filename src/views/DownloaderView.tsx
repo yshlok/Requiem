@@ -12,6 +12,7 @@ import {
   Plus,
   Search,
   Square,
+  X,
 } from 'lucide-react';
 import { requiemApi } from '../api/tauri';
 import { SegmentedControl } from '../components/SegmentedControl';
@@ -30,8 +31,11 @@ interface DownloaderViewProps {
   settings: AppSettings;
   onUpdateSettings: (next: AppSettings) => void;
   activeJob: QueueJob | undefined;
+  queuedJobs: QueueJob[];
   latestCompleted: QueueJob | undefined;
   onStartDownload: (req: DownloadRequest, meta?: MediaInspectResult | null) => void;
+  onUpdateDownloadMeta: (url: string, meta: MediaInspectResult) => void;
+  onUpdateQueuedFormat: (id: string, format: DownloadFormat) => void;
   onCancelDownload: (id: string) => void;
   onSendToVocalRemover: (filePath: string) => void;
   onNotify: (message: string) => void;
@@ -70,8 +74,11 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
   settings,
   onUpdateSettings,
   activeJob,
+  queuedJobs,
   latestCompleted,
   onStartDownload,
+  onUpdateDownloadMeta,
+  onUpdateQueuedFormat,
   onCancelDownload,
   onSendToVocalRemover,
   onNotify,
@@ -83,18 +90,25 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
   const [inspectError, setInspectError] = useState<string | null>(null);
   const [preview, setPreview] = useState<MediaInspectResult | null>(null);
   const lastClipSeenRef = useRef<string>('');
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const urlRef = useRef(url);
+  urlRef.current = url;
+  const inspectSeqRef = useRef(0);
 
   const prefs = settings.uiPreferences.downloader;
   const isAudioMode = prefs.quality === 'audio' || AUDIO_FORMATS.has(prefs.format);
   const activeOutputDir = isAudioMode ? settings.audioDownloadDir : settings.videoDownloadDir;
+  const matchedPreview = preview && preview.url.trim() === url.trim() ? preview : null;
 
   const updatePrefs = (patch: Partial<DownloaderPreferences>) => {
+    const latest = settingsRef.current;
     onUpdateSettings({
-      ...settings,
+      ...latest,
       uiPreferences: {
-        ...settings.uiPreferences,
+        ...latest.uiPreferences,
         downloader: {
-          ...prefs,
+          ...latest.uiPreferences.downloader,
           ...patch,
         },
       },
@@ -104,21 +118,32 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
   const inspectLink = async (targetUrl: string) => {
     const trimmed = targetUrl.trim();
     if (!trimmed) return;
+    const seq = ++inspectSeqRef.current;
     setInspecting(true);
     setInspectError(null);
+    if (preview && preview.url.trim() !== trimmed) {
+      setPreview(null);
+    }
     try {
-      const info = await requiemApi.media.inspectUrl(trimmed, settings.cookieBrowser);
-      setPreview(info);
-      if (info.duration && info.duration > 0) {
-        updatePrefs({
-          trimStart: '00:00',
-          trimEnd: formatTimestamp(Math.min(info.duration, 15)),
-        });
+      const info = await requiemApi.media.inspectUrl(trimmed, settingsRef.current.cookieBrowser);
+      onUpdateDownloadMeta(trimmed, info);
+      if (urlRef.current.trim() === trimmed && inspectSeqRef.current === seq) {
+        setPreview(info);
+        if (info.duration && info.duration > 0) {
+          updatePrefs({
+            trimStart: '00:00',
+            trimEnd: formatTimestamp(Math.min(info.duration, 15)),
+          });
+        }
       }
     } catch (err) {
-      setInspectError(err instanceof Error ? err.message : 'Could not inspect URL.');
+      if (urlRef.current.trim() === trimmed && inspectSeqRef.current === seq) {
+        setInspectError(err instanceof Error ? err.message : 'Could not inspect URL.');
+      }
     } finally {
-      setInspecting(false);
+      if (inspectSeqRef.current === seq) {
+        setInspecting(false);
+      }
     }
   };
 
@@ -127,6 +152,8 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
     if (!clip) return;
     lastClipSeenRef.current = clip;
     setUrl(clip);
+    setPreview(null);
+    setInspectError(null);
     if (/^https?:\/\//i.test(clip)) {
       void inspectLink(clip);
     }
@@ -146,6 +173,8 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
       ) {
         lastClipSeenRef.current = clip;
         setUrl(clip);
+        setPreview(null);
+        setInspectError(null);
         void inspectLink(clip);
       }
     };
@@ -169,28 +198,36 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const buildReq = (targetUrl: string, meta?: MediaInspectResult | null): DownloadRequest => ({
-    id: `dl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    url: targetUrl,
-    title: meta?.title,
-    thumbnail: meta?.thumbnail,
-    extractor: meta?.extractor,
-    quality: prefs.quality,
-    format: prefs.format,
-    noWatermark: prefs.noWatermark,
-    clipTrim: prefs.clipTrim,
-    trimStart: prefs.trimStart,
-    trimEnd: prefs.trimEnd,
-    outputDir: activeOutputDir,
-  });
+  const buildReq = (targetUrl: string, meta?: MediaInspectResult | null): DownloadRequest => {
+    const latest = settingsRef.current;
+    const p = latest.uiPreferences.downloader;
+    const audioMode = p.quality === 'audio' || AUDIO_FORMATS.has(p.format);
+    const dir = audioMode ? latest.audioDownloadDir : latest.videoDownloadDir;
+    const validMeta = meta && meta.url.trim() === targetUrl.trim() ? meta : null;
+    return {
+      id: `dl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      url: targetUrl,
+      title: validMeta?.title,
+      thumbnail: validMeta?.thumbnail,
+      extractor: validMeta?.extractor,
+      quality: p.quality,
+      format: p.format,
+      noWatermark: p.noWatermark,
+      clipTrim: p.clipTrim,
+      trimStart: p.trimStart,
+      trimEnd: p.trimEnd,
+      outputDir: dir,
+    };
+  };
 
-  const handleDownload = (autoInspect = false) => {
+  const handleDownload = (autoInspect = true) => {
     const trimmed = url.trim();
     if (!trimmed) return;
-    if (autoInspect && !preview && !inspecting) {
+    const validPreview = preview && preview.url.trim() === trimmed ? preview : null;
+    if (autoInspect && !validPreview && /^https?:\/\//i.test(trimmed)) {
       void inspectLink(trimmed);
     }
-    onStartDownload(buildReq(trimmed, preview), preview);
+    onStartDownload(buildReq(trimmed, validPreview), validPreview);
   };
 
   const handleQueueBatch = () => {
@@ -222,7 +259,7 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
   };
 
   const shownJob = activeJob || latestCompleted;
-  const estSize = formatBytes(preview?.filesizeApprox ?? null);
+  const estSize = formatBytes(matchedPreview?.filesizeApprox ?? null);
   const activeFormatHint = FORMAT_CHIPS.find((f) => f.value === prefs.format)?.hint ?? '';
 
   return (
@@ -272,7 +309,25 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
               className="rq-input"
               style={{ paddingLeft: '38px' }}
               value={url}
-              onChange={(e) => setUrl(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setUrl(next);
+                if (preview && preview.url.trim() !== next.trim()) {
+                  setPreview(null);
+                }
+                if (inspectError) setInspectError(null);
+              }}
+              onPaste={(e) => {
+                const pasted = e.clipboardData.getData('text').trim();
+                if (/^https?:\/\//i.test(pasted)) {
+                  e.preventDefault();
+                  lastClipSeenRef.current = pasted;
+                  setUrl(pasted);
+                  setPreview(null);
+                  setInspectError(null);
+                  void inspectLink(pasted);
+                }
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') handleDownload(true);
               }}
@@ -341,12 +396,12 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
           <section className="rq-card rq-card-elevate rq-stagger-2">
             <div className="rq-card-title">
               <span>Source Preview</span>
-              {preview && <span className="mono">{preview.extractor}</span>}
+              {matchedPreview && <span className="mono">{matchedPreview.extractor}</span>}
             </div>
 
             <div className="rq-preview-stage">
-              {preview?.thumbnail ? (
-                <img src={preview.thumbnail} alt={preview.title} />
+              {matchedPreview?.thumbnail ? (
+                <img src={matchedPreview.thumbnail} alt={matchedPreview.title} />
               ) : (
                 <div style={{ textAlign: 'center', padding: '20px', color: 'var(--ink-muted)', fontSize: '13px' }}>
                   {inspecting
@@ -354,7 +409,7 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
                     : 'Paste a link above to preview source streams and unlock visual trim'}
                 </div>
               )}
-              {preview && <span className="rq-duration-pill">{preview.durationText}</span>}
+              {matchedPreview && <span className="rq-duration-pill">{matchedPreview.durationText}</span>}
             </div>
 
             <div style={{ marginTop: '14px' }}>
@@ -362,29 +417,35 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
                 style={{
                   fontSize: '15px',
                   fontWeight: 600,
-                  color: preview ? 'var(--ink-primary)' : 'var(--ink-muted)',
+                  color: matchedPreview ? 'var(--ink-primary)' : 'var(--ink-muted)',
                   display: '-webkit-box',
                   WebkitLineClamp: 2,
                   WebkitBoxOrient: 'vertical',
                   overflow: 'hidden',
                 }}
               >
-                {preview ? preview.title : 'No media loaded'}
+                {matchedPreview ? matchedPreview.title : 'No media loaded'}
               </div>
               <div style={{ fontSize: '12.5px', color: 'var(--ink-secondary)', marginTop: '4px' }}>
-                {preview ? preview.uploader : 'Waiting for source link'}
+                {matchedPreview ? matchedPreview.uploader : 'Waiting for source link'}
               </div>
 
-              {preview && (
+              {matchedPreview && (
                 <div className="rq-meta-pills">
-                  {preview.width && preview.height && (
+                  {matchedPreview.width && matchedPreview.height && (
                     <span className="rq-meta-badge">
-                      {preview.width}x{preview.height}
+                      {matchedPreview.width}x{matchedPreview.height}
                     </span>
                   )}
-                  {preview.fps && <span className="rq-meta-badge">{Math.round(preview.fps)} fps</span>}
-                  {preview.vcodec && <span className="rq-meta-badge">{preview.vcodec.split('.')[0]}</span>}
-                  {preview.acodec && <span className="rq-meta-badge">{preview.acodec.split('.')[0]}</span>}
+                  {matchedPreview.fps && (
+                    <span className="rq-meta-badge">{Math.round(matchedPreview.fps)} fps</span>
+                  )}
+                  {matchedPreview.vcodec && (
+                    <span className="rq-meta-badge">{matchedPreview.vcodec.split('.')[0]}</span>
+                  )}
+                  {matchedPreview.acodec && (
+                    <span className="rq-meta-badge">{matchedPreview.acodec.split('.')[0]}</span>
+                  )}
                   {estSize && <span className="rq-meta-badge">~{estSize}</span>}
                 </div>
               )}
@@ -396,6 +457,7 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
               <span>Transfer Console</span>
               <span className="mono" style={{ color: shownJob ? 'var(--ink-primary)' : 'var(--ink-muted)' }}>
                 {shownJob ? shownJob.stage.toUpperCase() : 'STANDBY'}
+                {queuedJobs.length > 0 ? ` · ${queuedJobs.length} QUEUED` : ''}
               </span>
             </div>
 
@@ -449,7 +511,9 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
                     <button
                       type="button"
                       className="rq-btn-ghost"
-                      onClick={() => void requiemApi.fs.revealFile(shownJob.outputPath!)}
+                      onClick={() =>
+                        void requiemApi.fs.revealFile(shownJob.outputPath!, shownJob.outputDir)
+                      }
                     >
                       <FolderOpen size={14} />
                       <span>Reveal</span>
@@ -479,6 +543,90 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
                 {prefs.showLog ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
               </button>
             </div>
+
+            {queuedJobs.length > 0 && (
+              <div
+                style={{
+                  backgroundColor: 'var(--bg-rail)',
+                  borderRadius: '10px',
+                  padding: '10px 12px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '7px',
+                }}
+              >
+                <div
+                  className="mono"
+                  style={{ fontSize: '10.5px', color: 'var(--ink-muted)', letterSpacing: '0.06em' }}
+                >
+                  UP NEXT IN QUEUE ({queuedJobs.length})
+                </div>
+                {queuedJobs.map((q, idx) => (
+                  <div
+                    key={q.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      backgroundColor: 'var(--bg-control)',
+                      borderRadius: '8px',
+                      padding: '6px 10px',
+                    }}
+                  >
+                    <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>
+                      #{idx + 1}
+                    </span>
+                    <span
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        fontSize: '12px',
+                        fontWeight: 500,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {q.title}
+                    </span>
+                    <select
+                      value={q.downloadFormat || 'mp4'}
+                      onChange={(e) => onUpdateQueuedFormat(q.id, e.target.value as DownloadFormat)}
+                      aria-label="Queued format"
+                      className="mono"
+                      style={{
+                        height: '26px',
+                        borderRadius: '6px',
+                        backgroundColor: 'var(--bg-card)',
+                        color: 'var(--ink-primary)',
+                        padding: '0 8px',
+                        fontSize: '11px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {FORMAT_CHIPS.map((c) => (
+                        <option key={c.value} value={c.value}>
+                          {c.label}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => onCancelDownload(q.id)}
+                      style={{
+                        color: 'var(--ink-secondary)',
+                        display: 'flex',
+                        padding: '4px',
+                        borderRadius: '6px',
+                      }}
+                      title="Remove from queue"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
 
             <div className={`rq-accordion ${prefs.showLog ? 'open' : ''}`}>
               <div className="rq-accordion-inner">
@@ -597,7 +745,7 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
               <div className={`rq-accordion ${prefs.clipTrim ? 'open' : ''}`}>
                 <div className="rq-accordion-inner">
                   <TrimTimeline
-                    durationSec={preview?.duration}
+                    durationSec={matchedPreview?.duration}
                     trimStart={prefs.trimStart}
                     trimEnd={prefs.trimEnd}
                     onChange={(trimStart, trimEnd) => updatePrefs({ trimStart, trimEnd })}
@@ -648,7 +796,7 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
                 type="button"
                 className="rq-btn-ghost"
                 disabled={!url.trim()}
-                onClick={() => handleDownload(false)}
+                onClick={() => handleDownload(true)}
                 title="Add to Queue"
               >
                 <Plus size={14} />

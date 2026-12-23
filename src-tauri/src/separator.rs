@@ -39,6 +39,7 @@ where
             extra_json: None,
             error: Some("AI Vocal Engine (.venv) not found.".into()),
             log_line: None,
+            ..Default::default()
         });
         return;
     };
@@ -60,6 +61,7 @@ where
             extra_json: None,
             error: Some("worker_separate.py not found.".into()),
             log_line: None,
+            ..Default::default()
         });
         return;
     }
@@ -80,6 +82,7 @@ where
             extra_json: None,
         error: None,
         log_line: Some(format!("Launching ephemeral AI worker ({})...", req.model)),
+        ..Default::default()
     });
 
     let mut args = vec![
@@ -139,6 +142,7 @@ where
             extra_json: None,
             error: Some("Failed to start separation worker.".into()),
             log_line: None,
+            ..Default::default()
         });
         return;
     };
@@ -193,16 +197,8 @@ where
                             status: "running".into(),
                             progress: v["percent"].as_f64(),
                             stage: v["stage"].as_str().map(str::to_string),
-                            speed: None,
-                            eta: None,
-                            size_text: None,
-                            output_path: None,
-                            output_dir: None,
-                            vocals_path: None,
-                            instrumental_path: None,
-            extra_json: None,
-                            error: None,
                             log_line: v["message"].as_str().map(str::to_string),
+                            ..Default::default()
                         });
                         continue;
                     }
@@ -211,18 +207,8 @@ where
                             id: req.id.clone(),
                             kind: "separation".into(),
                             status: "running".into(),
-                            progress: None,
-                            stage: None,
-                            speed: None,
-                            eta: None,
-                            size_text: None,
-                            output_path: None,
-                            output_dir: None,
-                            vocals_path: None,
-                            instrumental_path: None,
-            extra_json: None,
-                            error: None,
                             log_line: v["message"].as_str().map(str::to_string),
+                            ..Default::default()
                         });
                         continue;
                     }
@@ -247,6 +233,7 @@ where
                             extra_json: None,
                             error: None,
                             log_line: Some("Separation complete. Worker unloaded cleanly (0 MB idle RAM/VRAM).".into()),
+                            ..Default::default()
                         });
                         continue;
                     }
@@ -279,6 +266,7 @@ where
             extra_json: None,
                 error: None,
                 log_line: Some(line),
+                ..Default::default()
             });
         }
     }
@@ -307,6 +295,7 @@ where
             extra_json: None,
             error: None,
             log_line: Some("Separation cancelled.".into()),
+            ..Default::default()
         });
     } else if !finished_cleanly {
         emit(JobEvent {
@@ -329,6 +318,7 @@ where
                 last_error
             }),
             log_line: None,
+            ..Default::default()
         });
     }
 }

@@ -419,6 +419,9 @@ export interface QueueJob {
   vocalsPath?: string;
   instrumentalPath?: string;
   sourceInputPath?: string;
+  sourceUrl?: string;
+  downloadQuality?: QualityPreset;
+  downloadFormat?: DownloadFormat;
   extraJson?: string;
   error?: string;
   logs: string[];
@@ -434,6 +437,9 @@ export interface JobEvent {
   speed?: string;
   eta?: string;
   sizeText?: string;
+  title?: string;
+  thumbnail?: string | null;
+  extractor?: string;
   outputPath?: string;
   outputDir?: string;
   vocalsPath?: string;

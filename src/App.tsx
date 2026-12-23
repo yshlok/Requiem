@@ -6,14 +6,67 @@ import { Titlebar } from './components/Titlebar';
 import type {
   AppSettings,
   AppView,
+  DownloadFormat,
   DownloadRequest,
   EngineStatus,
   JobEvent,
   MediaInspectResult,
+  QualityPreset,
   QueueJob,
   SeparationRequest,
   SvfiRequest,
 } from './types/requiem';
+
+const AUDIO_DL_FORMATS = new Set<DownloadFormat>(['wav', 'flac', 'm4a', 'mp3']);
+
+function inferPlatformFromUrl(rawUrl: string): string {
+  const u = rawUrl.trim().toLowerCase();
+  if (/https?:\/\/(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\//.test(u)) return 'Youtube';
+  if (/https?:\/\/(www\.|vm\.|vt\.)?tiktok\.com\//.test(u)) return 'Tiktok';
+  if (/https?:\/\/(www\.)?instagram\.com\//.test(u)) return 'Instagram';
+  if (/https?:\/\/(www\.|mobile\.)?(x\.com|twitter\.com)\//.test(u)) return 'Twitter';
+  if (/https?:\/\/(www\.|old\.)?(reddit\.com|redd\.it)\//.test(u)) return 'Reddit';
+  if (/https?:\/\/(www\.|clips\.)?twitch\.tv\//.test(u)) return 'Twitch';
+  if (/https?:\/\/(www\.|m\.)?soundcloud\.com\//.test(u)) return 'Soundcloud';
+  if (/https?:\/\/(www\.|player\.)?vimeo\.com\//.test(u)) return 'Vimeo';
+  return 'Universal';
+}
+
+function inferYoutubeThumbFromUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  const shortMatch = trimmed.match(/https?:\/\/youtu\.be\/([A-Za-z0-9_-]{11})/i);
+  if (shortMatch?.[1]) return `https://i.ytimg.com/vi/${shortMatch[1]}/hqdefault.jpg`;
+  const watchMatch = trimmed.match(/[?&]v=([A-Za-z0-9_-]{11})/i);
+  if (watchMatch?.[1]) return `https://i.ytimg.com/vi/${watchMatch[1]}/hqdefault.jpg`;
+  const pathMatch = trimmed.match(/youtube\.com\/(?:shorts|live|embed)\/([A-Za-z0-9_-]{11})/i);
+  if (pathMatch?.[1]) return `https://i.ytimg.com/vi/${pathMatch[1]}/hqdefault.jpg`;
+  return null;
+}
+
+function cleanTitleFromPath(outputPath?: string | null): string | null {
+  if (!outputPath) return null;
+  const parts = outputPath.split(/[/\\]/);
+  const file = parts[parts.length - 1] || '';
+  const dot = file.lastIndexOf('.');
+  const stem = (dot > 0 ? file.slice(0, dot) : file).trim();
+  if (!stem) return null;
+  const stripped = stem.replace(/\s+\[[A-Za-z0-9_-]{6,}\]$/, '').trim();
+  return stripped.replace(/_/g, ' ').trim() || null;
+}
+
+function formatDownloadSubtitle(
+  extractor: string,
+  quality: string,
+  format: string
+): string {
+  return `${extractor} · ${quality.toUpperCase()} · ${format.toUpperCase()}`;
+}
+
+function replaceSubtitleExtractor(subtitle: string, extractor: string): string {
+  const parts = subtitle.split(' · ');
+  if (parts.length <= 1) return extractor;
+  return [extractor, ...parts.slice(1)].join(' · ');
+}
 import { DownloaderView } from './views/DownloaderView';
 import { QueueView } from './views/QueueView';
 import { SettingsView } from './views/SettingsView';
@@ -53,6 +106,7 @@ export const App: React.FC = () => {
 
   const jobsRef = useRef<QueueJob[]>([]);
   jobsRef.current = jobs;
+  const historyLoadedRef = useRef(false);
 
   const pushToast = useCallback((title: string, actionLabel?: string, onAction?: () => void) => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
@@ -78,13 +132,41 @@ export const App: React.FC = () => {
       }
     });
     void requiemApi.history.get().then((hist) => {
-      if (hist.length > 0) setJobs(hist);
+      if (hist.length > 0) {
+        const repaired = hist.map((job) => {
+          if (job.kind !== 'download') return job;
+          const loggedUrl =
+            job.sourceUrl ||
+            (job.logs.find((l) => l.startsWith('$ yt-dlp '))?.slice('$ yt-dlp '.length).trim() ??
+              '');
+          const inferredPlatform = loggedUrl ? inferPlatformFromUrl(loggedUrl) : 'Universal';
+          const needsTitleFix = /^https?:\/\//i.test(job.title);
+          const repairedTitle = needsTitleFix
+            ? cleanTitleFromPath(job.outputPath) || job.title
+            : job.title;
+          const repairedThumb =
+            job.thumbnail || (loggedUrl ? inferYoutubeThumbFromUrl(loggedUrl) : null);
+          const repairedSubtitle =
+            job.subtitle.startsWith('Universal · ') && inferredPlatform !== 'Universal'
+              ? replaceSubtitleExtractor(job.subtitle, inferredPlatform)
+              : job.subtitle;
+          return {
+            ...job,
+            sourceUrl: job.sourceUrl || (loggedUrl || undefined),
+            title: repairedTitle,
+            thumbnail: repairedThumb,
+            subtitle: repairedSubtitle,
+          };
+        });
+        setJobs(repaired);
+      }
+      historyLoadedRef.current = true;
     });
     void refreshEngine();
   }, [refreshEngine]);
 
   useEffect(() => {
-    if (jobs.length > 0) {
+    if (historyLoadedRef.current) {
       void requiemApi.history.save(jobs);
     }
   }, [jobs]);
@@ -92,21 +174,34 @@ export const App: React.FC = () => {
   useEffect(() => {
     return requiemApi.jobs.onEvent((ev: JobEvent) => {
       const targetJob = jobsRef.current.find((j) => j.id === ev.id);
-      const wasRunning = targetJob?.status === 'running';
+      const wasActive = targetJob?.status === 'running' || targetJob?.status === 'queued';
 
       setJobs((prev) =>
         prev.map((j) => {
           if (j.id !== ev.id) return j;
           const nextLogs = ev.logLine ? [...j.logs.slice(-120), ev.logLine] : j.logs;
+          const nextOutputPath = ev.outputPath ?? j.outputPath;
+          let nextTitle = ev.title ?? j.title;
+          if (!ev.title && nextOutputPath && /^https?:\/\//i.test(nextTitle)) {
+            nextTitle = cleanTitleFromPath(nextOutputPath) || nextTitle;
+          }
+          const nextSubtitle =
+            ev.extractor && j.kind === 'download'
+              ? replaceSubtitleExtractor(j.subtitle, ev.extractor)
+              : j.subtitle;
+
           return {
             ...j,
             status: ev.status,
+            title: nextTitle,
+            subtitle: nextSubtitle,
+            thumbnail: ev.thumbnail !== undefined && ev.thumbnail !== null ? ev.thumbnail : j.thumbnail,
             progress: ev.progress !== undefined ? ev.progress : j.progress,
             stage: ev.stage ?? j.stage,
             speed: ev.speed !== undefined ? ev.speed : j.speed,
             eta: ev.eta !== undefined ? ev.eta : j.eta,
             sizeText: ev.sizeText !== undefined ? ev.sizeText : j.sizeText,
-            outputPath: ev.outputPath ?? j.outputPath,
+            outputPath: nextOutputPath,
             outputDir: ev.outputDir ?? j.outputDir,
             vocalsPath: ev.vocalsPath ?? j.vocalsPath,
             instrumentalPath: ev.instrumentalPath ?? j.instrumentalPath,
@@ -117,22 +212,25 @@ export const App: React.FC = () => {
         })
       );
 
-      if (wasRunning && ev.status === 'completed') {
+      if (wasActive && ev.status === 'completed') {
+        const displayTitle = ev.title || targetJob?.title || 'Media';
         if (ev.kind === 'separation') {
           void refreshEngine();
           pushToast(
-            `Vocals separated: ${targetJob?.title || 'Track'}`,
+            `Vocals separated: ${displayTitle}`,
             'Open',
             ev.outputDir ? () => void requiemApi.fs.openFolder(ev.outputDir!) : undefined
           );
         } else {
           pushToast(
-            `Finished: ${targetJob?.title || 'Media'}`,
+            `Finished: ${displayTitle}`,
             ev.outputPath ? 'Reveal' : undefined,
-            ev.outputPath ? () => void requiemApi.fs.revealFile(ev.outputPath!) : undefined
+            ev.outputPath
+              ? () => void requiemApi.fs.revealFile(ev.outputPath!, ev.outputDir)
+              : undefined
           );
         }
-      } else if (wasRunning && ev.status === 'failed') {
+      } else if (wasActive && ev.status === 'failed') {
         pushToast(`${ev.kind} failed`);
       }
     });
@@ -165,21 +263,81 @@ export const App: React.FC = () => {
   }, []);
 
   const handleStartDownload = useCallback((req: DownloadRequest, meta?: MediaInspectResult | null) => {
+    const reqUrl = req.url.trim();
+    const matchedMeta = meta && meta.url.trim() === reqUrl ? meta : null;
+    const hasActiveDownload = jobsRef.current.some(
+      (j) => j.kind === 'download' && (j.status === 'running' || j.status === 'queued')
+    );
+    const platform = matchedMeta?.extractor || inferPlatformFromUrl(reqUrl);
     enqueueJob({
       id: req.id,
       kind: 'download',
-      title: meta?.title || req.url,
-      subtitle: `${meta?.extractor || 'Universal'} · ${req.quality.toUpperCase()} · ${req.format.toUpperCase()}`,
-      status: 'running',
-      progress: 1,
-      stage: 'Connecting',
-      thumbnail: meta?.thumbnail ?? null,
+      title: matchedMeta?.title || req.title || reqUrl,
+      subtitle: formatDownloadSubtitle(platform, req.quality, req.format),
+      status: hasActiveDownload ? 'queued' : 'running',
+      progress: hasActiveDownload ? 0 : 1,
+      stage: hasActiveDownload ? 'Queued' : 'Connecting',
+      thumbnail: matchedMeta?.thumbnail ?? req.thumbnail ?? inferYoutubeThumbFromUrl(reqUrl),
       outputDir: req.outputDir,
+      sourceUrl: reqUrl,
+      downloadQuality: req.quality,
+      downloadFormat: req.format,
       logs: [],
       createdAt: Date.now(),
     });
     void requiemApi.jobs.startDownload(req);
   }, [enqueueJob]);
+
+  const handleUpdateDownloadMeta = useCallback((targetUrl: string, meta: MediaInspectResult) => {
+    const normTarget = targetUrl.trim();
+    setJobs((prev) =>
+      prev.map((j) => {
+        if (j.kind !== 'download' || j.sourceUrl?.trim() !== normTarget) return j;
+        const nextTitle = /^https?:\/\//i.test(j.title) ? meta.title : j.title;
+        const nextThumb = meta.thumbnail ?? j.thumbnail;
+        const nextSubtitle = meta.extractor
+          ? replaceSubtitleExtractor(j.subtitle, meta.extractor)
+          : j.subtitle;
+        return {
+          ...j,
+          title: nextTitle,
+          thumbnail: nextThumb,
+          subtitle: nextSubtitle,
+        };
+      })
+    );
+  }, []);
+
+  const handleUpdateQueuedDownloadFormat = useCallback(
+    async (id: string, format: DownloadFormat) => {
+      if (!settings) return;
+      const target = jobsRef.current.find((j) => j.id === id);
+      if (!target || target.kind !== 'download' || target.status !== 'queued') return;
+      const isAudio = AUDIO_DL_FORMATS.has(format);
+      const nextQuality: QualityPreset = isAudio
+        ? 'audio'
+        : target.downloadQuality && target.downloadQuality !== 'audio'
+          ? target.downloadQuality
+          : 'lossless';
+      const nextDir = isAudio ? settings.audioDownloadDir : settings.videoDownloadDir;
+      const updated = await requiemApi.jobs.updateQueuedDownload(id, nextQuality, format, nextDir);
+      if (!updated) return;
+      setJobs((prev) =>
+        prev.map((j) => {
+          if (j.id !== id || j.status !== 'queued') return j;
+          const extractor = j.subtitle.split(' · ')[0] || 'Universal';
+          return {
+            ...j,
+            downloadQuality: nextQuality,
+            downloadFormat: format,
+            outputDir: nextDir,
+            subtitle: formatDownloadSubtitle(extractor, nextQuality, format),
+          };
+        })
+      );
+    },
+    [settings]
+  );
 
   const handleStartSeparation = useCallback((req: SeparationRequest, fileName: string) => {
     enqueueJob({
@@ -236,6 +394,14 @@ export const App: React.FC = () => {
   });
 
   const dlJobs = useMemo(() => pickJobs('download'), [jobs]);
+  const dlQueuedJobs = useMemo(
+    () =>
+      jobs
+        .filter((j) => j.kind === 'download' && j.status === 'queued')
+        .slice()
+        .reverse(),
+    [jobs]
+  );
   const svfiJobs = useMemo(() => pickJobs('svfi'), [jobs]);
   const svfiQueuedCount = useMemo(
     () => jobs.filter((j) => j.kind === 'svfi' && j.status === 'queued').length,
@@ -267,8 +433,11 @@ export const App: React.FC = () => {
                 settings={settings}
                 onUpdateSettings={updateSettings}
                 activeJob={dlJobs.active}
+                queuedJobs={dlQueuedJobs}
                 latestCompleted={dlJobs.latest}
                 onStartDownload={handleStartDownload}
+                onUpdateDownloadMeta={handleUpdateDownloadMeta}
+                onUpdateQueuedFormat={handleUpdateQueuedDownloadFormat}
                 onCancelDownload={(id) => void requiemApi.jobs.cancelDownload(id)}
                 onSendToVocalRemover={(p) => {
                   setIncomingVocalFile(p);
@@ -322,6 +491,7 @@ export const App: React.FC = () => {
                   })
                 }
                 onCancelJob={handleCancelJob}
+                onUpdateQueuedDownloadFormat={handleUpdateQueuedDownloadFormat}
                 onRemoveJob={(id) => setJobs((prev) => prev.filter((j) => j.id !== id))}
                 onClearCompleted={() => {
                   setJobs((prev) => prev.filter((j) => j.status === 'running' || j.status === 'queued'));

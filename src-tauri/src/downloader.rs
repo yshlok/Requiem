@@ -2,15 +2,92 @@ use crate::binaries::{kill_process_tree, resolve_binaries, CREATE_NO_WINDOW};
 use crate::models::{AppSettings, DownloadRequest, JobEvent, MediaInspectResult};
 use once_cell::sync::Lazy;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Mutex;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+static DOWNLOAD_QUEUE_LOCK: Lazy<tokio::sync::Mutex<()>> =
+    Lazy::new(|| tokio::sync::Mutex::new(()));
 static ACTIVE_DOWNLOADS: Lazy<Mutex<HashMap<String, u32>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static QUEUED_DOWNLOAD_REQS: Lazy<Mutex<HashMap<String, DownloadRequest>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static CANCELLED_DOWNLOADS: Lazy<Mutex<HashSet<String>>> =
+    Lazy::new(|| Mutex::new(HashSet::new()));
+
+pub enum DownloadCancelOutcome {
+    RunningKilled,
+    QueuedCancelled,
+    NotFound,
+}
+
+fn dl_event(id: &str, status: &str) -> JobEvent {
+    JobEvent {
+        id: id.to_string(),
+        kind: "download".into(),
+        status: status.into(),
+        ..Default::default()
+    }
+}
+
+fn clean_opt_meta(val: Option<&str>) -> Option<String> {
+    let s = val?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("NA") || s.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn parse_rq_meta_line(line: &str) -> Option<(Option<String>, Option<String>, Option<String>)> {
+    let raw_json = line.strip_prefix("[RQ_META]")?.trim();
+    let v: Value = serde_json::from_str(raw_json).ok()?;
+    let title = clean_opt_meta(v["title"].as_str());
+    let thumbnail = clean_opt_meta(v["thumbnail"].as_str())
+        .filter(|t| t.starts_with("http://") || t.starts_with("https://"));
+    let extractor = clean_opt_meta(v["extractor_key"].as_str())
+        .or_else(|| clean_opt_meta(v["extractor"].as_str()));
+    Some((title, thumbnail, extractor))
+}
+
+fn fallback_title_from_path(path: &str) -> Option<String> {
+    let stem = Path::new(path).file_stem()?.to_str()?.trim();
+    if stem.is_empty() {
+        return None;
+    }
+    let without_id = if let Some(idx) = stem.rfind(" [") {
+        if stem.ends_with(']') && idx > 0 {
+            &stem[..idx]
+        } else {
+            stem
+        }
+    } else {
+        stem
+    };
+    Some(without_id.replace('_', " ").trim().to_string())
+}
+
+pub fn update_queued_download_req(
+    id: &str,
+    quality: String,
+    format: String,
+    output_dir: Option<String>,
+) -> bool {
+    let mut map = QUEUED_DOWNLOAD_REQS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(req) = map.get_mut(id) {
+        req.quality = quality;
+        req.format = format;
+        req.output_dir = output_dir;
+        true
+    } else {
+        false
+    }
+}
 
 fn format_duration(sec: Option<f64>) -> String {
     let Some(s) = sec else {
@@ -160,24 +237,65 @@ pub async fn run_download_job<F>(req: DownloadRequest, settings: AppSettings, em
 where
     F: Fn(JobEvent) + Send + Sync + 'static,
 {
+    QUEUED_DOWNLOAD_REQS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(req.id.clone(), req.clone());
+
+    if CANCELLED_DOWNLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&req.id)
+    {
+        QUEUED_DOWNLOAD_REQS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&req.id);
+        emit(JobEvent {
+            stage: Some("Cancelled".into()),
+            log_line: Some("Download cancelled by user.".into()),
+            ..dl_event(&req.id, "cancelled")
+        });
+        return;
+    }
+
+    let _queue_guard = match DOWNLOAD_QUEUE_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            emit(JobEvent {
+                progress: Some(0.0),
+                stage: Some("Queued".into()),
+                ..dl_event(&req.id, "queued")
+            });
+            DOWNLOAD_QUEUE_LOCK.lock().await
+        }
+    };
+
+    let req = QUEUED_DOWNLOAD_REQS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&req.id)
+        .unwrap_or(req);
+
+    if CANCELLED_DOWNLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&req.id)
+    {
+        emit(JobEvent {
+            stage: Some("Cancelled".into()),
+            log_line: Some("Download cancelled by user.".into()),
+            ..dl_event(&req.id, "cancelled")
+        });
+        return;
+    }
+
     let bins = resolve_binaries().await;
     let Some(yt_dlp) = bins.yt_dlp else {
         emit(JobEvent {
-            id: req.id,
-            kind: "download".into(),
-            status: "failed".into(),
-            progress: None,
             stage: Some("Failed".into()),
-            speed: None,
-            eta: None,
-            size_text: None,
-            output_path: None,
-            output_dir: None,
-            vocals_path: None,
-            instrumental_path: None,
-            extra_json: None,
             error: Some("yt-dlp binary is missing.".into()),
-            log_line: None,
+            ..dl_event(&req.id, "failed")
         });
         return;
     };
@@ -210,6 +328,8 @@ where
         "--embed-metadata".into(),
         "--progress-template".into(),
         "download:[RQ_PROG]%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s|%(progress.speed)s|%(progress.eta)s".into(),
+        "--print".into(),
+        "before_dl:[RQ_META]%(.{extractor_key,extractor,thumbnail,title})j".into(),
         "--print".into(),
         "after_move:[RQ_DONE]%(filepath)s".into(),
         "-o".into(),
@@ -331,21 +451,11 @@ where
     args.push(req.url.trim().to_string());
 
     emit(JobEvent {
-        id: req.id.clone(),
-        kind: "download".into(),
-        status: "running".into(),
         progress: Some(1.0),
         stage: Some("Connecting to source".into()),
-        speed: None,
-        eta: None,
-        size_text: None,
-        output_path: None,
         output_dir: Some(out_dir.clone()),
-        vocals_path: None,
-        instrumental_path: None,
-            extra_json: None,
-        error: None,
         log_line: Some(format!("$ yt-dlp {}", req.url.trim())),
+        ..dl_event(&req.id, "running")
     });
 
     let mut cmd = Command::new(yt_dlp);
@@ -357,21 +467,9 @@ where
 
     let Ok(mut child) = cmd.spawn() else {
         emit(JobEvent {
-            id: req.id,
-            kind: "download".into(),
-            status: "failed".into(),
-            progress: None,
             stage: Some("Failed".into()),
-            speed: None,
-            eta: None,
-            size_text: None,
-            output_path: None,
-            output_dir: None,
-            vocals_path: None,
-            instrumental_path: None,
-            extra_json: None,
             error: Some("Failed to spawn yt-dlp process.".into()),
-            log_line: None,
+            ..dl_event(&req.id, "failed")
         });
         return;
     };
@@ -409,6 +507,9 @@ where
     drop(tx);
 
     let mut final_output_path: Option<String> = None;
+    let mut resolved_title: Option<String> = None;
+    let mut resolved_thumbnail: Option<String> = None;
+    let mut resolved_extractor: Option<String> = None;
     let mut last_error_line = String::new();
     let mut stream_count: u32 = 0;
     let mut max_progress: f64 = 1.0;
@@ -416,6 +517,25 @@ where
     while let Some((raw, is_err)) = rx.recv().await {
         let line = raw.trim().to_string();
         if line.is_empty() {
+            continue;
+        }
+
+        if let Some((meta_title, meta_thumb, meta_ext)) = parse_rq_meta_line(&line) {
+            if meta_title.is_some() {
+                resolved_title = meta_title.clone();
+            }
+            if meta_thumb.is_some() {
+                resolved_thumbnail = meta_thumb.clone();
+            }
+            if meta_ext.is_some() {
+                resolved_extractor = meta_ext.clone();
+            }
+            emit(JobEvent {
+                title: meta_title,
+                thumbnail: meta_thumb,
+                extractor: meta_ext,
+                ..dl_event(&req.id, "running")
+            });
             continue;
         }
 
@@ -476,21 +596,12 @@ where
             };
 
             emit(JobEvent {
-                id: req.id.clone(),
-                kind: "download".into(),
-                status: "running".into(),
                 progress: Some(max_progress),
                 stage: Some(stage_label.into()),
                 speed: speed_txt,
                 eta: eta_txt,
                 size_text: size_txt,
-                output_path: None,
-                output_dir: None,
-                vocals_path: None,
-                instrumental_path: None,
-            extra_json: None,
-                error: None,
-                log_line: None,
+                ..dl_event(&req.id, "running")
             });
             continue;
         }
@@ -509,21 +620,10 @@ where
             };
             max_progress = max_progress.max(pct);
             emit(JobEvent {
-                id: req.id.clone(),
-                kind: "download".into(),
-                status: "running".into(),
                 progress: Some(max_progress),
                 stage: Some(stg.into()),
-                speed: None,
-                eta: None,
-                size_text: None,
-                output_path: None,
-                output_dir: None,
-                vocals_path: None,
-                instrumental_path: None,
-            extra_json: None,
-                error: None,
                 log_line: Some(line),
+                ..dl_event(&req.id, "running")
             });
             continue;
         }
@@ -534,21 +634,10 @@ where
         {
             max_progress = max_progress.max(95.0);
             emit(JobEvent {
-                id: req.id.clone(),
-                kind: "download".into(),
-                status: "running".into(),
                 progress: Some(max_progress),
                 stage: Some("Encoding & muxing".into()),
-                speed: None,
-                eta: None,
-                size_text: None,
-                output_path: None,
-                output_dir: None,
-                vocals_path: None,
-                instrumental_path: None,
-            extra_json: None,
-                error: None,
                 log_line: Some(line),
+                ..dl_event(&req.id, "running")
             });
             continue;
         }
@@ -569,39 +658,15 @@ where
         if let Some((pct, stg)) = bump {
             max_progress = max_progress.max(pct);
             emit(JobEvent {
-                id: req.id.clone(),
-                kind: "download".into(),
-                status: "running".into(),
                 progress: Some(max_progress),
                 stage: Some(stg.into()),
-                speed: None,
-                eta: None,
-                size_text: None,
-                output_path: None,
-                output_dir: None,
-                vocals_path: None,
-                instrumental_path: None,
-            extra_json: None,
-                error: None,
                 log_line: Some(line),
+                ..dl_event(&req.id, "running")
             });
         } else {
             emit(JobEvent {
-                id: req.id.clone(),
-                kind: "download".into(),
-                status: "running".into(),
-                progress: None,
-                stage: None,
-                speed: None,
-                eta: None,
-                size_text: None,
-                output_path: None,
-                output_dir: None,
-                vocals_path: None,
-                instrumental_path: None,
-            extra_json: None,
-                error: None,
                 log_line: Some(line),
+                ..dl_event(&req.id, "running")
             });
         }
     }
@@ -615,21 +680,9 @@ where
 
     if !was_tracked {
         emit(JobEvent {
-            id: req.id,
-            kind: "download".into(),
-            status: "cancelled".into(),
-            progress: None,
             stage: Some("Cancelled".into()),
-            speed: None,
-            eta: None,
-            size_text: None,
-            output_path: None,
-            output_dir: None,
-            vocals_path: None,
-            instrumental_path: None,
-            extra_json: None,
-            error: None,
             log_line: Some("Download cancelled by user.".into()),
+            ..dl_event(&req.id, "cancelled")
         });
     } else if matches!(status, Ok(s) if s.success()) {
         let final_dir = final_output_path
@@ -637,62 +690,61 @@ where
             .and_then(|p| Path::new(p).parent())
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| out_dir.clone());
+        let final_title = resolved_title.or_else(|| {
+            final_output_path
+                .as_deref()
+                .and_then(fallback_title_from_path)
+        });
         emit(JobEvent {
-            id: req.id,
-            kind: "download".into(),
-            status: "completed".into(),
             progress: Some(100.0),
             stage: Some("Completed".into()),
-            speed: None,
-            eta: None,
-            size_text: None,
+            title: final_title,
+            thumbnail: resolved_thumbnail,
+            extractor: resolved_extractor,
             output_path: final_output_path.clone(),
             output_dir: Some(final_dir),
-            vocals_path: None,
-            instrumental_path: None,
-            extra_json: None,
-            error: None,
             log_line: Some(
                 final_output_path
                     .map(|p| format!("Saved -> {p}"))
                     .unwrap_or_else(|| "Download finished.".into()),
             ),
+            ..dl_event(&req.id, "completed")
         });
     } else {
         emit(JobEvent {
-            id: req.id,
-            kind: "download".into(),
-            status: "failed".into(),
-            progress: None,
             stage: Some("Failed".into()),
-            speed: None,
-            eta: None,
-            size_text: None,
-            output_path: None,
-            output_dir: None,
-            vocals_path: None,
-            instrumental_path: None,
-            extra_json: None,
             error: Some(if last_error_line.is_empty() {
                 "yt-dlp failed.".into()
             } else {
                 last_error_line
             }),
-            log_line: None,
+            ..dl_event(&req.id, "failed")
         });
     }
 }
 
-pub async fn cancel_download_job(id: &str) -> bool {
+pub async fn cancel_download_job(id: &str) -> DownloadCancelOutcome {
     let pid = ACTIVE_DOWNLOADS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(id);
     if let Some(pid) = pid {
         kill_process_tree(pid).await;
-        return true;
+        return DownloadCancelOutcome::RunningKilled;
     }
-    false
+    let was_queued = QUEUED_DOWNLOAD_REQS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id)
+        .is_some();
+    if was_queued {
+        CANCELLED_DOWNLOADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string());
+        return DownloadCancelOutcome::QueuedCancelled;
+    }
+    DownloadCancelOutcome::NotFound
 }
 
 #[cfg(test)]
@@ -717,5 +769,62 @@ mod tests {
         assert_eq!(format_speed_human(2.5 * 1024.0 * 1024.0), "2.5 MB/s");
         assert_eq!(height_cap("1440"), Some(1440));
         assert_eq!(height_cap("lossless"), None);
+    }
+
+    #[test]
+    fn parse_rq_meta_line_extracts_title_thumb_and_extractor() {
+        let sample = r#"[RQ_META]{"extractor_key": "Youtube", "extractor": "youtube", "thumbnail": "https://i.ytimg.com/vi/abc/maxresdefault.jpg", "title": "My Track | Test"}"#;
+        let parsed = parse_rq_meta_line(sample).unwrap();
+        assert_eq!(parsed.0.as_deref(), Some("My Track | Test"));
+        assert_eq!(
+            parsed.1.as_deref(),
+            Some("https://i.ytimg.com/vi/abc/maxresdefault.jpg")
+        );
+        assert_eq!(parsed.2.as_deref(), Some("Youtube"));
+
+        let na_sample = r#"[RQ_META]{"extractor_key": "generic", "thumbnail": "NA", "title": "Audio Track"}"#;
+        let parsed_na = parse_rq_meta_line(na_sample).unwrap();
+        assert_eq!(parsed_na.0.as_deref(), Some("Audio Track"));
+        assert_eq!(parsed_na.1, None);
+        assert_eq!(parsed_na.2.as_deref(), Some("generic"));
+    }
+
+    #[test]
+    fn queued_download_request_can_be_updated_and_cancelled() {
+        let id = "dl_unit_queue_test";
+        QUEUED_DOWNLOAD_REQS
+            .lock()
+            .unwrap()
+            .insert(
+                id.into(),
+                DownloadRequest {
+                    id: id.into(),
+                    url: "https://youtu.be/abc".into(),
+                    title: None,
+                    thumbnail: None,
+                    extractor: None,
+                    quality: "lossless".into(),
+                    format: "mp4".into(),
+                    no_watermark: true,
+                    clip_trim: false,
+                    trim_start: "00:00".into(),
+                    trim_end: "00:15".into(),
+                    output_dir: Some("C:\\AE\\Downloads".into()),
+                },
+            );
+        assert!(update_queued_download_req(
+            id,
+            "audio".into(),
+            "wav".into(),
+            Some("C:\\AE\\Audio".into())
+        ));
+        {
+            let map = QUEUED_DOWNLOAD_REQS.lock().unwrap();
+            let updated = map.get(id).unwrap();
+            assert_eq!(updated.quality, "audio");
+            assert_eq!(updated.format, "wav");
+            assert_eq!(updated.output_dir.as_deref(), Some("C:\\AE\\Audio"));
+        }
+        QUEUED_DOWNLOAD_REQS.lock().unwrap().remove(id);
     }
 }

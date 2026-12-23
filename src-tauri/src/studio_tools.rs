@@ -20,18 +20,7 @@ fn make_event(id: String, kind: &'static str, status: &'static str) -> JobEvent 
         id,
         kind: kind.into(),
         status: status.into(),
-        progress: None,
-        stage: None,
-        speed: None,
-        eta: None,
-        size_text: None,
-        output_path: None,
-        output_dir: None,
-        vocals_path: None,
-        instrumental_path: None,
-        extra_json: None,
-        error: None,
-        log_line: None,
+        ..Default::default()
     }
 }
 

@@ -94,7 +94,8 @@ export const requiemApi = {
     listVideosInFolder: (dirPath: string) =>
       invoke<string[]>('list_videos_in_folder_cmd', { dirPath }),
     openFolder: (targetPath: string) => invoke<void>('open_folder_cmd', { targetPath }),
-    revealFile: (filePath: string) => invoke<void>('reveal_file_cmd', { filePath }),
+    revealFile: (filePath: string, fallbackDir?: string) =>
+      invoke<void>('reveal_file_cmd', { filePath, fallbackDir }),
     readTextFile: (filePath: string) => invoke<string>('read_text_file_cmd', { filePath }),
     writeTextFile: (filePath: string, content: string) =>
       invoke<void>('write_text_file_cmd', { filePath, content }),
@@ -105,6 +106,8 @@ export const requiemApi = {
   },
   jobs: {
     startDownload: (req: DownloadRequest) => invoke<void>('start_download_cmd', { req }),
+    updateQueuedDownload: (id: string, quality: string, format: string, outputDir?: string) =>
+      invoke<boolean>('update_queued_download_cmd', { id, quality, format, outputDir }),
     cancelDownload: (id: string) => invoke<boolean>('cancel_download_cmd', { id }),
     startSeparation: (req: SeparationRequest) => invoke<void>('start_separation_cmd', { req }),
     cancelSeparation: (id: string) => invoke<boolean>('cancel_separation_cmd', { id }),

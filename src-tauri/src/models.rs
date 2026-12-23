@@ -541,13 +541,19 @@ pub struct QueueJob {
     pub instrumental_path: Option<String>,
     pub source_input_path: Option<String>,
     #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub download_quality: Option<String>,
+    #[serde(default)]
+    pub download_format: Option<String>,
+    #[serde(default)]
     pub extra_json: Option<String>,
     pub error: Option<String>,
     pub logs: Vec<String>,
     pub created_at: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobEvent {
     pub id: String,
@@ -558,6 +564,12 @@ pub struct JobEvent {
     pub speed: Option<String>,
     pub eta: Option<String>,
     pub size_text: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub extractor: Option<String>,
     pub output_path: Option<String>,
     pub output_dir: Option<String>,
     pub vocals_path: Option<String>,

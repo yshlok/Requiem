@@ -210,30 +210,63 @@ async fn pick_media_file_cmd(app: AppHandle) -> Option<String> {
         .map(|p| p.to_string())
 }
 
+fn normalize_win_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let without_unc = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    without_unc.replace('/', r"\")
+}
+
+fn format_explorer_select_arg(raw_path: &str) -> String {
+    let norm = normalize_win_path(raw_path).replace('"', "");
+    format!("/select,\"{norm}\"")
+}
+
 #[tauri::command]
 fn open_folder_cmd(target_path: String) {
-    if target_path.is_empty() {
+    let norm = normalize_win_path(&target_path).replace('"', "");
+    if norm.is_empty() {
         return;
     }
-    let _ = std::process::Command::new("explorer")
-        .arg(&target_path)
+    let p = Path::new(&norm);
+    let dir_str = if p.is_file() {
+        p.parent()
+            .map(|par| par.to_string_lossy().to_string())
+            .unwrap_or_default()
+    } else if p.exists() {
+        norm
+    } else if let Some(parent) = p.parent().filter(|par| par.exists()) {
+        parent.to_string_lossy().to_string()
+    } else {
+        return;
+    };
+    if dir_str.is_empty() {
+        return;
+    }
+    let _ = std::process::Command::new("explorer.exe")
+        .raw_arg(format!("\"{dir_str}\""))
         .creation_flags(binaries::CREATE_NO_WINDOW)
         .spawn();
 }
 
 #[tauri::command]
-fn reveal_file_cmd(file_path: String) {
-    if file_path.is_empty() {
-        return;
+fn reveal_file_cmd(file_path: String, fallback_dir: Option<String>) {
+    let norm = normalize_win_path(&file_path);
+    if !norm.is_empty() {
+        let p = Path::new(&norm);
+        if p.exists() {
+            let _ = std::process::Command::new("explorer.exe")
+                .raw_arg(format_explorer_select_arg(&norm))
+                .creation_flags(binaries::CREATE_NO_WINDOW)
+                .spawn();
+            return;
+        }
+        if let Some(parent) = p.parent().filter(|par| par.exists()) {
+            open_folder_cmd(parent.to_string_lossy().to_string());
+            return;
+        }
     }
-    let p = Path::new(&file_path);
-    if p.exists() {
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", file_path))
-            .creation_flags(binaries::CREATE_NO_WINDOW)
-            .spawn();
-    } else if let Some(parent) = p.parent() {
-        open_folder_cmd(parent.to_string_lossy().to_string());
+    if let Some(dir) = fallback_dir {
+        open_folder_cmd(dir);
     }
 }
 
@@ -257,8 +290,35 @@ fn start_download_cmd(app: AppHandle, req: DownloadRequest) {
 }
 
 #[tauri::command]
-async fn cancel_download_cmd(id: String) -> bool {
-    downloader::cancel_download_job(&id).await
+fn update_queued_download_cmd(
+    id: String,
+    quality: String,
+    format: String,
+    output_dir: Option<String>,
+) -> bool {
+    downloader::update_queued_download_req(&id, quality, format, output_dir)
+}
+
+#[tauri::command]
+async fn cancel_download_cmd(app: AppHandle, id: String) -> bool {
+    match downloader::cancel_download_job(&id).await {
+        downloader::DownloadCancelOutcome::RunningKilled => true,
+        downloader::DownloadCancelOutcome::QueuedCancelled => {
+            emit_job(
+                &app,
+                JobEvent {
+                    id,
+                    kind: "download".into(),
+                    status: "cancelled".into(),
+                    stage: Some("Cancelled".into()),
+                    log_line: Some("Download removed from queue.".into()),
+                    ..Default::default()
+                },
+            );
+            true
+        }
+        downloader::DownloadCancelOutcome::NotFound => false,
+    }
 }
 
 #[tauri::command]
@@ -445,6 +505,7 @@ pub fn run() {
             open_folder_cmd,
             reveal_file_cmd,
             start_download_cmd,
+            update_queued_download_cmd,
             cancel_download_cmd,
             start_separation_cmd,
             cancel_separation_cmd,
@@ -465,4 +526,17 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Requiem");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_select_arg_keeps_switch_unquoted_and_normalizes_path() {
+        assert_eq!(
+            format_explorer_select_arg(r"\\?\C:/AE/Audio/Chase_for_Closure [koo6Mn6_xeQ].wav"),
+            r#"/select,"C:\AE\Audio\Chase_for_Closure [koo6Mn6_xeQ].wav""#
+        );
+    }
 }

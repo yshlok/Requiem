@@ -56,6 +56,7 @@ async fn run_ffmpeg_with_progress<F>(
             extra_json: None,
             error: Some("FFmpeg binary is missing.".into()),
             log_line: None,
+            ..Default::default()
         });
         return;
     };
@@ -79,6 +80,7 @@ async fn run_ffmpeg_with_progress<F>(
             extra_json: None,
         error: None,
         log_line: Some(format!("$ ffmpeg -> {out_file}")),
+        ..Default::default()
     });
 
     let mut cmd = Command::new(ffmpeg);
@@ -104,6 +106,7 @@ async fn run_ffmpeg_with_progress<F>(
             extra_json: None,
             error: Some("Failed to spawn FFmpeg.".into()),
             log_line: None,
+            ..Default::default()
         });
         return;
     };
@@ -170,6 +173,7 @@ async fn run_ffmpeg_with_progress<F>(
             extra_json: None,
                                 error: None,
                                 log_line: None,
+                                ..Default::default()
                             });
                         }
                     }
@@ -193,6 +197,7 @@ async fn run_ffmpeg_with_progress<F>(
             extra_json: None,
                 error: None,
                 log_line: Some(line),
+                ..Default::default()
             });
         }
     }
@@ -221,6 +226,7 @@ async fn run_ffmpeg_with_progress<F>(
             extra_json: None,
             error: None,
             log_line: Some("Cancelled by user.".into()),
+            ..Default::default()
         });
     } else if matches!(status, Ok(s) if s.success()) {
         emit(JobEvent {
@@ -239,6 +245,7 @@ async fn run_ffmpeg_with_progress<F>(
             extra_json: None,
             error: None,
             log_line: Some(format!("Saved -> {out_file}")),
+            ..Default::default()
         });
     } else {
         emit(JobEvent {
@@ -261,6 +268,7 @@ async fn run_ffmpeg_with_progress<F>(
                 last_err
             }),
             log_line: None,
+            ..Default::default()
         });
     }
 }
