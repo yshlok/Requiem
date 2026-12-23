@@ -6,6 +6,7 @@ import {
   Film,
   FolderOpen,
   FolderPlus,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Upload,
@@ -22,9 +23,11 @@ import type {
   QueueJob,
   SvfiEncoder,
   SvfiFactor,
+  SvfiFlowScale,
   SvfiModelId,
   SvfiPreferences,
   SvfiRequest,
+  SvfiSceneSensitivity,
   SvfiSmoothnessMode,
 } from '../types/requiem';
 
@@ -42,20 +45,50 @@ interface SvfiViewProps {
   onNotify: (msg: string) => void;
 }
 
+const MODELS: Array<{ id: SvfiModelId; label: string; hint: string }> = [
+  {
+    id: 'rife-v4.26',
+    label: 'RIFE v4.26',
+    hint: 'Default · Best face & line stability with lower warp distortion',
+  },
+  {
+    id: 'rife-v4.22',
+    label: 'RIFE v4.22',
+    hint: 'Classic Flagship · Snappy in-between motion on fast edits',
+  },
+  {
+    id: 'rife-v4.13',
+    label: 'RIFE v4.13',
+    hint: 'Anime Sharp · Crisp cel-shaded edges on 2D animation',
+  },
+];
+
 const FACTORS: SvfiFactor[] = [2, 4, 8, 10, 12, 16];
 
 const ENCODERS: Array<{ value: SvfiEncoder; label: string; ext: string; hint: string }> = [
-  { value: 'h264_hw', label: 'H.264', ext: 'mp4', hint: 'Universal · Explorer Thumbnails + AE + Player' },
-  { value: 'hevc_hw', label: 'HEVC', ext: 'mp4', hint: 'Compact High-FPS · Hardware NVENC' },
-  { value: 'avi_lossless', label: 'AVI Lossless', ext: 'avi', hint: 'Lossless RGB UtVideo · Direct AE / Premiere' },
-  { value: 'prores_422_hq', label: 'ProRes 422', ext: 'mov', hint: '10-bit Master MOV · Editing Standard' },
-  { value: 'mov', label: 'MOV', ext: 'mov', hint: 'QuickTime High-Profile · Thumbnails + AE' },
-  { value: 'png_seq', label: 'PNG Seq', ext: 'png', hint: 'Lossless Frame Sequence Folder' },
+  { value: 'h264_hw', label: 'H.264', ext: 'mp4', hint: 'MP4 High Profile · Explorer Thumbnails + AE + Media Player' },
+  { value: 'hevc_hw', label: 'HEVC', ext: 'mp4', hint: 'Compact High-FPS MP4 · Hardware NVENC constqp 4' },
+  { value: 'avi_lossless', label: 'AVI', ext: 'avi', hint: 'Lossless RGB (UtVideo) · Direct After Effects / Premiere' },
+  { value: 'prores_422_hq', label: 'ProRes', ext: 'mov', hint: 'Apple ProRes 422 HQ 10-bit · Editing Master MOV' },
+  { value: 'mov', label: 'MOV', ext: 'mov', hint: 'QuickTime High-Profile · Explorer Thumbnails + AE' },
+  { value: 'png_seq', label: 'PNG Seq', ext: 'png', hint: 'Lossless Frame Sequence Folder (%08d.png)' },
 ];
 
 const SMOOTHNESS_MODES: Array<{ value: SvfiSmoothnessMode; label: string }> = [
   { value: 'off', label: 'Off' },
   { value: 'anime', label: 'Anime Dedup' },
+];
+
+const FLOW_SCALES: Array<{ value: SvfiFlowScale; label: string }> = [
+  { value: 'auto', label: 'Auto (>1080p)' },
+  { value: 'full', label: '1.0x Full' },
+  { value: 'half', label: '0.5x UHD' },
+];
+
+const SCENE_SENS_OPTIONS: Array<{ value: SvfiSceneSensitivity; label: string }> = [
+  { value: 'balanced', label: 'Balanced' },
+  { value: 'strict', label: 'Strict' },
+  { value: 'relaxed', label: 'Relaxed' },
 ];
 
 function basenameNoExt(p: string): string {
@@ -94,6 +127,16 @@ function pickValidEncoder(raw: string): SvfiEncoder {
   return match ? match.value : 'h264_hw';
 }
 
+function pickValidModel(raw: string, available: string[] | undefined): SvfiModelId {
+  const listed = MODELS.find((m) => m.id === raw);
+  if (listed && (!available || available.length === 0 || available.includes(listed.id))) {
+    return listed.id;
+  }
+  if (available?.includes('rife-v4.26')) return 'rife-v4.26';
+  if (available?.includes('rife-v4.22')) return 'rife-v4.22';
+  return 'rife-v4.26';
+}
+
 export const SvfiView: React.FC<SvfiViewProps> = ({
   settings,
   engineStatus,
@@ -109,7 +152,9 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
 }) => {
   const prefs = settings.uiPreferences.svfi;
   const activeEncoder = pickValidEncoder(prefs.encoder);
-  const activeSmoothness: SvfiSmoothnessMode = prefs.smoothnessMode === 'anime' ? 'anime' : 'off';
+  const activeModel = pickValidModel(prefs.model, engineStatus?.rifeModels);
+  const activeSmoothness: SvfiSmoothnessMode =
+    prefs.smoothnessMode === 'anime' || prefs.dedupEnabled ? 'anime' : 'off';
 
   const [sourceMode, setSourceMode] = useState<'single' | 'folder'>('single');
   const [probe, setProbe] = useState<MediaProbeResult | null>(null);
@@ -124,6 +169,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
   const [trimEnabled, setTrimEnabled] = useState(false);
   const [trimStart, setTrimStart] = useState('00:00');
   const [trimEnd, setTrimEnd] = useState('00:00');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [showLog, setShowLog] = useState(prefs.showLog);
 
   const patchSvfi = (patch: Partial<SvfiPreferences>) => {
@@ -134,7 +180,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
         svfi: {
           ...prefs,
           fpsMode: 'multiplier',
-          model: 'rife-v4.26',
+          model: activeModel,
           encoder: activeEncoder,
           smoothnessMode: activeSmoothness,
           ...patch,
@@ -150,7 +196,6 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
       const res = await requiemApi.media.probeFile(filePath);
       setProbe(res);
       setPreviewUrl(convertFileSrc(res.path));
-      setClipName(basenameNoExt(res.path));
       setTrimEnabled(false);
       setTrimStart('00:00');
       setTrimEnd(formatTimestamp(res.duration || 0));
@@ -223,42 +268,42 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
   const srcFps = probe?.fps && probe.fps > 0.1 ? probe.fps : 60;
   const computedOutFps = computeNtscOutputFps(srcFps, prefs.factor);
   const encoderInfo = ENCODERS.find((e) => e.value === activeEncoder) || ENCODERS[0];
+  const modelInfo = MODELS.find((m) => m.id === activeModel) || MODELS[0];
+
+  const resolvedSingleStem = useMemo(() => {
+    if (clipName.trim()) return sanitizeClipName(clipName);
+    if (probe) return sanitizeClipName(basenameNoExt(probe.path));
+    return 'clip';
+  }, [clipName, probe]);
 
   const predictedFilename = useMemo(() => {
-    const stem = sanitizeClipName(clipName || (probe ? basenameNoExt(probe.path) : 'clip'));
     const fpsStr = formatFps(computedOutFps);
-    const base = `${stem}-${prefs.factor}x-SVFI-${fpsStr}fps`;
+    const base = `${resolvedSingleStem}-${prefs.factor}x-SVFI-${fpsStr}fps`;
     return activeEncoder === 'png_seq' ? `${base}/%08d.png` : `${base}.${encoderInfo.ext}`;
-  }, [clipName, probe, prefs.factor, computedOutFps, activeEncoder, encoderInfo.ext]);
-
-  const bestModel: SvfiModelId = engineStatus?.rifeModels.includes('rife-v4.26')
-    ? 'rife-v4.26'
-    : engineStatus?.rifeModels.includes('rife-v4.22')
-      ? 'rife-v4.22'
-      : (engineStatus?.rifeModels[0] as SvfiModelId) || 'rife-v4.26';
+  }, [resolvedSingleStem, prefs.factor, computedOutFps, activeEncoder, encoderInfo.ext]);
 
   const makeRequest = (inputPath: string, customClipName: string, allowTrim: boolean): SvfiRequest => ({
     id: `svfi_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     inputPath,
     clipName: sanitizeClipName(customClipName || basenameNoExt(inputPath)),
-    model: bestModel,
+    model: activeModel,
     fpsMode: 'multiplier',
     factor: prefs.factor,
     targetFps: 240,
     encoder: activeEncoder,
-    tenBit: false,
-    sceneGuard: true,
-    sceneSensitivity: 'balanced',
+    tenBit: prefs.tenBit,
+    sceneGuard: prefs.sceneGuard,
+    sceneSensitivity: prefs.sceneSensitivity || 'balanced',
     dedupEnabled: activeSmoothness === 'anime',
     dedupThreshold: 1.8,
-    flowScale: 'auto',
-    temporalTta: true,
-    spatialTta: false,
+    flowScale: prefs.flowScale || 'auto',
+    temporalTta: prefs.temporalTta,
+    spatialTta: prefs.spatialTta,
     deblock: prefs.detailEnhance,
     casSharpen: prefs.detailEnhance,
     detailEnhance: prefs.detailEnhance,
     removeCaptions: prefs.removeCaptions,
-    keepAudio: true,
+    keepAudio: prefs.keepAudio,
     safeFpsCap: false,
     trimEnabled: allowTrim && trimEnabled && !!probe?.duration,
     trimStart,
@@ -272,8 +317,9 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
         onNotify('Pick a folder containing video clips first.');
         return;
       }
+      const prefix = clipName.trim() ? `${sanitizeClipName(clipName)}-` : '';
       folderVideos.forEach((videoPath) => {
-        const name = basenameNoExt(videoPath);
+        const name = `${prefix}${basenameNoExt(videoPath)}`;
         onStartSvfi(makeRequest(videoPath, name, false), `${name} (${prefs.factor}x)`);
       });
       onNotify(`Queued ${folderVideos.length} clip(s) from folder`);
@@ -284,7 +330,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
       onNotify('Select a source video first.');
       return;
     }
-    const cleanName = sanitizeClipName(clipName || basenameNoExt(probe.path));
+    const cleanName = resolvedSingleStem;
     onStartSvfi(makeRequest(probe.path, cleanName, true), `${cleanName} (${prefs.factor}x)`);
   };
 
@@ -296,14 +342,12 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
         <div>
           <h1 className="rq-page-title">SVFI Interpolation</h1>
           <p className="rq-page-subtitle">
-            {bestModel.toUpperCase()} · Scene-Cut Guard · Visually Lossless Output
+            {modelInfo.label} · Optical Flow Frame Interpolation
           </p>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          {queuedCount > 0 && (
-            <span className="rq-meta-badge">{queuedCount} queued</span>
-          )}
+          {queuedCount > 0 && <span className="rq-meta-badge">{queuedCount} queued</span>}
           <span className="rq-meta-badge">
             {engineStatus?.rifeReady ? 'RIFE Vulkan Ready' : 'Engine Offline'}
           </span>
@@ -311,7 +355,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
       </div>
 
       <div className="rq-svfi-grid">
-        {/* LEFT COLUMN: Horizontal 16:9 Source Preview OR Folder Queue */}
+        {/* LEFT COLUMN: 16:9 Source Preview / Folder Stage + Always-Visible Clip Name */}
         <div className="rq-col-stack">
           <section className="rq-card rq-stagger-1" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
@@ -342,7 +386,6 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                         onClick={() => {
                           setProbe(null);
                           setPreviewUrl('');
-                          setClipName('');
                         }}
                       >
                         <X size={13} />
@@ -375,7 +418,6 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                 </div>
               ) : (
                 <>
-                  {/* Horizontal 16:9 Playable Preview */}
                   <div className="rq-preview-stage">
                     <video
                       key={previewUrl}
@@ -386,7 +428,6 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                     />
                   </div>
 
-                  {/* Clean Metadata Row */}
                   <div className="rq-meta-pills" style={{ marginTop: 0 }}>
                     {probe.width && probe.height && (
                       <span className="rq-meta-badge">
@@ -399,39 +440,9 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                     {probe.duration > 0 && (
                       <span className="rq-meta-badge">{formatTimestamp(probe.duration)}</span>
                     )}
-                    <span className="rq-meta-badge">
-                      → {formatFps(computedOutFps)} fps
-                    </span>
+                    <span className="rq-meta-badge">→ {formatFps(computedOutFps)} fps</span>
                   </div>
 
-                  {/* Clip Name + Output Filename Preview */}
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                      <span style={{ fontSize: '12px', color: 'var(--ink-secondary)' }}>Clip Name</span>
-                      <span
-                        className="mono"
-                        style={{
-                          fontSize: '11px',
-                          color: 'var(--ink-muted)',
-                          maxWidth: '280px',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                        title={predictedFilename}
-                      >
-                        {predictedFilename}
-                      </span>
-                    </div>
-                    <input
-                      className="rq-input mono"
-                      value={clipName}
-                      onChange={(e) => setClipName(e.target.value)}
-                      placeholder="s3"
-                    />
-                  </div>
-
-                  {/* Compact Trim Range Toggle */}
                   {probe.duration > 0.25 && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -499,7 +510,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                 {folderVideos.length > 0 && (
                   <div
                     style={{
-                      maxHeight: '160px',
+                      maxHeight: '150px',
                       overflowY: 'auto',
                       display: 'flex',
                       flexDirection: 'column',
@@ -542,9 +553,44 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                 )}
               </div>
             )}
+
+            {/* Always-Visible Clip Name Field (blank = auto uses source clip filename) */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingTop: '2px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                <span style={{ fontSize: '12px', color: 'var(--ink-secondary)' }}>
+                  Clip Name <span style={{ color: 'var(--ink-muted)' }}>(blank = clip name)</span>
+                </span>
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: '11px',
+                    color: 'var(--ink-muted)',
+                    maxWidth: '280px',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                  title={predictedFilename}
+                >
+                  {sourceMode === 'folder' && !clipName.trim()
+                    ? `<clip>-${prefs.factor}x-SVFI-${formatFps(computedOutFps)}fps.${encoderInfo.ext}`
+                    : predictedFilename}
+                </span>
+              </div>
+              <input
+                className="rq-input mono"
+                value={clipName}
+                onChange={(e) => setClipName(e.target.value)}
+                placeholder={
+                  probe
+                    ? `${basenameNoExt(probe.path)} (leave blank to auto-use)`
+                    : 'Leave blank to use source clip filename'
+                }
+              />
+            </div>
           </section>
 
-          {/* Active or Recent Progress Strip */}
+          {/* Active / Recent Progress Strip */}
           {(activeJob || latestCompleted) && (
             <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
               {activeJob ? (
@@ -635,23 +681,45 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
           )}
         </div>
 
-        {/* RIGHT COLUMN: Focused Controls */}
-        <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-          {/* Multiplier */}
+        {/* RIGHT COLUMN: Focused, Transparent & Testable Controls */}
+        <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
+          {/* 1. Interpolation Model */}
+          <div>
+            <div className="rq-card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span>INTERPOLATION ENGINE</span>
+              <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-secondary)' }}>VULKAN</span>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '6px' }}>
+              {MODELS.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  className={`rq-chip ${activeModel === m.id ? 'active' : ''}`}
+                  onClick={() => patchSvfi({ model: m.id })}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            <div style={{ fontSize: '11.5px', color: 'var(--ink-muted)', marginTop: '6px' }}>
+              {modelInfo.hint}
+            </div>
+          </div>
+
+          {/* 2. Multiplier */}
           <div>
             <div className="rq-card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span>MULTIPLIER</span>
               <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-secondary)' }}>
-                {probe ? `${prefs.factor}x → ${formatFps(computedOutFps)} fps` : `${prefs.factor}x`}
+                {probe ? `${prefs.factor}x → ${formatFps(computedOutFps)} fps` : `${prefs.factor}x selected`}
               </span>
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: '6px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, minmax(0, 1fr))', gap: '6px' }}>
               {FACTORS.map((f) => (
                 <button
                   key={f}
                   type="button"
-                  className={`rq-seg-btn ${prefs.factor === f ? 'active' : ''}`}
-                  style={{ height: '32px' }}
+                  className={`rq-chip ${prefs.factor === f ? 'active' : ''}`}
                   onClick={() => patchSvfi({ factor: f })}
                 >
                   {f}x
@@ -660,22 +728,23 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
             </div>
           </div>
 
-          {/* Output Encoder */}
+          {/* 3. Output Encoder */}
           <div>
             <div className="rq-card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span>OUTPUT ENCODER</span>
-              <span style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>{encoderInfo.ext.toUpperCase()}</span>
+              <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-secondary)' }}>
+                {encoderInfo.label} · .{encoderInfo.ext}
+              </span>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '6px' }}>
               {ENCODERS.map((enc) => (
                 <button
                   key={enc.value}
                   type="button"
-                  className={`rq-flag-chip ${activeEncoder === enc.value ? 'active' : ''}`}
-                  style={{ justifyContent: 'center', fontWeight: 500 }}
+                  className={`rq-chip ${activeEncoder === enc.value ? 'active' : ''}`}
                   onClick={() => patchSvfi({ encoder: enc.value })}
                 >
-                  <span>{enc.label}</span>
+                  {enc.label}
                 </button>
               ))}
             </div>
@@ -684,9 +753,14 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
             </div>
           </div>
 
-          {/* Smoothness Optimization */}
+          {/* 4. Smoothness Optimization (Plain Explanation) */}
           <div>
-            <div className="rq-card-title">SMOOTHNESS OPTIMIZATION</div>
+            <div className="rq-card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span>SMOOTHNESS OPTIMIZATION</span>
+              <span style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>
+                {activeSmoothness === 'anime' ? 'Merges repeated frames' : 'Standard 1:1 flow'}
+              </span>
+            </div>
             <SegmentedControl
               options={SMOOTHNESS_MODES}
               value={activeSmoothness}
@@ -699,38 +773,72 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
               }
               variant="subtle"
             />
+            <div style={{ fontSize: '11.5px', color: 'var(--ink-muted)', marginTop: '6px', lineHeight: 1.4 }}>
+              Anime clips often repeat frames (animated on 2s/3s). Keep <strong>Off</strong> for 30/60fps video, or use <strong>Anime Dedup</strong> to remove duplicate frames so RIFE generates smooth continuous motion.
+            </div>
           </div>
 
-          {/* Clean Quality & Caption Removal Toggles */}
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '10px',
-              backgroundColor: 'var(--bg-rail)',
-              borderRadius: 'var(--radius-control)',
-              padding: '12px',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
-              <div>
-                <div style={{ fontSize: '13px', fontWeight: 500 }}>Enhance Details</div>
-                <div style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>
-                  Clean source compression & crisp edge restore
-                </div>
-              </div>
-              <ToggleSwitch
-                checked={prefs.detailEnhance}
-                onChange={(v) => patchSvfi({ detailEnhance: v, deblock: v, casSharpen: v })}
-                label="Enhance Details"
-              />
+          {/* 5. Processing & Quality Switches (Best Defaults ON, Testable) */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <div className="rq-card-title" style={{ marginBottom: 0 }}>QUALITY & PROCESSING</div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '6px' }}>
+              <button
+                type="button"
+                className={`rq-option-pill ${prefs.sceneGuard ? 'on' : ''}`}
+                title="Prevents morphing/warping across hard scene edits"
+                onClick={() => patchSvfi({ sceneGuard: !prefs.sceneGuard })}
+              >
+                <span>Scene-Cut Guard</span>
+                <span className={`rq-status-dot ${prefs.sceneGuard ? 'ready' : 'idle'}`} />
+              </button>
+
+              <button
+                type="button"
+                className={`rq-option-pill ${prefs.temporalTta ? 'on' : ''}`}
+                title="Temporal TTA (-z) checks forward & backward motion for cleaner flow"
+                onClick={() => patchSvfi({ temporalTta: !prefs.temporalTta })}
+              >
+                <span>Temporal TTA (-z)</span>
+                <span className={`rq-status-dot ${prefs.temporalTta ? 'ready' : 'idle'}`} />
+              </button>
+
+              <button
+                type="button"
+                className={`rq-option-pill ${prefs.detailEnhance ? 'on' : ''}`}
+                title="Cleans compression noise before RIFE & applies CAS edge sharpening"
+                onClick={() => patchSvfi({ detailEnhance: !prefs.detailEnhance, deblock: !prefs.detailEnhance, casSharpen: !prefs.detailEnhance })}
+              >
+                <span>Enhance Details</span>
+                <span className={`rq-status-dot ${prefs.detailEnhance ? 'ready' : 'idle'}`} />
+              </button>
+
+              <button
+                type="button"
+                className={`rq-option-pill ${prefs.keepAudio ? 'on' : ''}`}
+                title="Preserves audio track in output container"
+                onClick={() => patchSvfi({ keepAudio: !prefs.keepAudio })}
+              >
+                <span>Keep Audio</span>
+                <span className={`rq-status-dot ${prefs.keepAudio ? 'ready' : 'idle'}`} />
+              </button>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
+            {/* Caption / Watermark Remover Toggle */}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '12px',
+                backgroundColor: 'var(--bg-rail)',
+                borderRadius: 'var(--radius-control)',
+                padding: '10px 12px',
+              }}
+            >
               <div>
                 <div style={{ fontSize: '13px', fontWeight: 500 }}>Remove Captions & Text</div>
                 <div style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>
-                  Auto-detect subtitles, UIDs & corner watermarks cleanly
+                  Auto-detect subtitles, UIDs & corner watermarks before RIFE
                 </div>
               </div>
               <ToggleSwitch
@@ -739,9 +847,64 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                 label="Remove Captions & Text"
               />
             </div>
+
+            {/* Compact Collapsible Advanced Tuning */}
+            <div>
+              <button
+                type="button"
+                className="rq-accordion-trigger"
+                onClick={() => setAdvancedOpen((v) => !v)}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  <SlidersHorizontal size={12} />
+                  <span>Advanced Tuning</span>
+                </span>
+                {advancedOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              </button>
+              <div className={`rq-accordion ${advancedOpen ? 'open' : ''}`}>
+                <div className="rq-accordion-inner" style={{ display: 'flex', flexDirection: 'column', gap: '10px', paddingTop: '8px' }}>
+                  <div>
+                    <div style={{ fontSize: '11px', color: 'var(--ink-muted)', marginBottom: '4px' }}>OPTICAL FLOW SCALE</div>
+                    <SegmentedControl
+                      options={FLOW_SCALES}
+                      value={prefs.flowScale || 'auto'}
+                      onChange={(flowScale) => patchSvfi({ flowScale })}
+                      variant="subtle"
+                    />
+                  </div>
+                  <div>
+                    <div style={{ fontSize: '11px', color: 'var(--ink-muted)', marginBottom: '4px' }}>CUT SENSITIVITY</div>
+                    <SegmentedControl
+                      options={SCENE_SENS_OPTIONS}
+                      value={prefs.sceneSensitivity || 'balanced'}
+                      onChange={(sceneSensitivity) => patchSvfi({ sceneSensitivity })}
+                      variant="subtle"
+                    />
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '6px' }}>
+                    <button
+                      type="button"
+                      className={`rq-option-pill ${prefs.spatialTta ? 'on' : ''}`}
+                      onClick={() => patchSvfi({ spatialTta: !prefs.spatialTta })}
+                    >
+                      <span>Spatial TTA (-x)</span>
+                      <span className={`rq-status-dot ${prefs.spatialTta ? 'ready' : 'idle'}`} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`rq-option-pill ${prefs.tenBit ? 'on' : ''}`}
+                      onClick={() => patchSvfi({ tenBit: !prefs.tenBit })}
+                    >
+                      <span>10-Bit Output</span>
+                      <span className={`rq-status-dot ${prefs.tenBit ? 'ready' : 'idle'}`} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
-          {/* Dedicated SVFI Output Folder */}
+          {/* 6. Output Folder */}
           <div
             style={{
               display: 'flex',
@@ -790,7 +953,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
             </div>
           </div>
 
-          {/* Primary CTA */}
+          {/* 7. Primary CTA */}
           <button
             type="button"
             className="rq-btn-cta"
