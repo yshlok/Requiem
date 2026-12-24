@@ -13,7 +13,7 @@ Designed for zero idle resource usage (~27–28 MB RAM at rest), no flashy accen
    - Maintains separate persistent output folders for Video (`videoDownloadDir`) and Audio (`audioDownloadDir`).
    - Built-in clip trimming, quality presets, container/codec selection (`MP4`, `MOV`, `MKV`, `WEBM`, `WAV`, `FLAC`, `M4A`, `MP3`), watermark removal flags, and persistent UI options.
 2. **SVFI Interpolation** (`src/views/SvfiView.tsx`, `src-tauri/src/svfi.rs`)
-   - Standalone **RIFE v4.26** (`rife-ncnn-vulkan`) frame interpolation (`2x`, `4x`, `8x`, `10x`, `12x`, `16x`) with exact NTSC frame-rate preservation, fast packet PTS trim seeking, `64x40` rawvideo scene-cut protection, and anime duplicate-frame smoothness collapsing.
+   - Standalone **RIFE v4.26** (`worker_rife.py` CUDA exact-timestep FP16 + `rife-ncnn-vulkan` fallback) frame interpolation (`2x`, `4x`, `8x`, `10x`, `12x`, `16x`) with exact NTSC frame-rate preservation, fast packet PTS trim seeking, `64x40` rawvideo scene-cut protection, Safe 480fps Cap, and anime duplicate-frame smoothness collapsing.
    - Horizontal 16:9 playable `<video>` preview + **Full Folder** sequential batch interpolation.
    - Optional **Enhance Details** (`engine/worker_enhance.py` using `2x_OpenProteus_Compact_i2_70K` FP16 CUDA neural restoration before RIFE) and toggleable **Remove Captions & Text** (`engine/worker_text_remove.py` using RapidOCR + Big-LaMa CUDA inpainting before RIFE).
    - 6 focused output encoders (`H.264`, `HEVC`, `AVI Lossless` UtVideo, `ProRes 422`, `MOV`, `PNG Seq`) with visible Windows Explorer thumbnails and After Effects compatibility.

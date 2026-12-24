@@ -17,6 +17,7 @@ pub struct BinaryPaths {
     pub rife_model_dirs: Vec<PathBuf>,
     pub text_remove_script: PathBuf,
     pub enhance_script: PathBuf,
+    pub rife_script: PathBuf,
     pub worker_script: PathBuf,
     pub models_dir: PathBuf,
     pub bin_dir: PathBuf,
@@ -130,6 +131,7 @@ pub async fn resolve_binaries() -> BinaryPaths {
 
     let text_remove_script = engine_root.join("worker_text_remove.py");
     let enhance_script = engine_root.join("worker_enhance.py");
+    let rife_script = engine_root.join("worker_rife.py");
     let worker_script = engine_root.join("worker_separate.py");
 
     BinaryPaths {
@@ -142,6 +144,7 @@ pub async fn resolve_binaries() -> BinaryPaths {
         rife_model_dirs,
         text_remove_script,
         enhance_script,
+        rife_script,
         worker_script,
         models_dir,
         bin_dir,
@@ -347,7 +350,8 @@ pub async fn get_engine_status() -> EngineStatus {
         }
     }
     rife_models.sort();
-    let rife_ready = bins.flow_exe.is_some() && !rife_models.is_empty();
+    let rife_ready = (bins.python.is_some() && bins.rife_script.exists())
+        || (bins.flow_exe.is_some() && !rife_models.is_empty());
 
     EngineStatus {
         yt_dlp,

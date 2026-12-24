@@ -245,7 +245,7 @@ impl Default for SvfiPreferences {
             detail_enhance: true,
             remove_captions: false,
             keep_audio: true,
-            safe_fps_cap: false,
+            safe_fps_cap: true,
             show_log: false,
         }
     }

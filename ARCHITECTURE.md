@@ -22,6 +22,7 @@ This document explains the internal design of **Requiem** so developers and AI a
   - `rife_model_dirs`: Collects models from both `engine/rife/model/` and `C:\Users\4real\Desktop\Scripts\Requiem-RIFE-Assets\model/`.
   - `text_remove_script`: `engine/worker_text_remove.py`.
   - `enhance_script`: `engine/worker_enhance.py`.
+  - `rife_script`: `engine/worker_rife.py`.
 - `models.rs` & `settings.rs`:
   - `AppSettings` & `UiPreferences` persisted to `%APPDATA%\Requiem\settings.json` (plus `merge_defaults` forward-compatibility on load) and `history.json` for queue persistence.
   - Separate directories: `video_download_dir`, `audio_download_dir`, `svfi_dir`, `separation_dir`.
@@ -32,18 +33,15 @@ This document explains the internal design of **Requiem** so developers and AI a
      - Crisp lossless PNG extraction with spline chroma upsampling (`-sws_flags spline+accurate_rnd+full_chroma_int`, `format=pix_fmts=rgb24|rgb48be`, `-c:v png -fps_mode passthrough -compression_level 0`) — never pre-blurs source frames.
      - When `trim_enabled && first_frame >= 240` on seekable containers, uses fast `-c:v copy -f framehash -hash crc32 pipe:1` packet PTS calculation (`relSec`) so decoding starts right before the trim window.
      - Extracts `1` lookahead frame past trim end when trimming so the clip has **zero dead duplicate tail frames**.
-  3. **Optional Pre-RIFE Caption Removal & Neural Detail Enhancement** (`req.remove_captions`, `req.detail_enhance`):
+  3. **Optional Pre-RIFE Caption Removal** (`req.remove_captions`):
      - If `req.remove_captions` is ON: invokes `python -u engine/worker_text_remove.py --input-dir <active_raw_dir>`, mapping `[PROGRESS]` output to `8%–15%`.
-     - If `req.detail_enhance` is ON: invokes `python -u engine/worker_enhance.py` (`2x_OpenProteus_Compact_i2_70K.pth` FP16 CUDA `2x -> antialiased 1x` with tiled 4K VRAM safety and offline Rec.709 edge-preserving fallback) before `16->8bit` splitting, scene-cut scanning, and RIFE so optical flow tracks clean restored detail and exact enhanced anchors are preserved.
-  4. **16-bit Split & `64x40` Cut/Dedup Scan**:
-     - Converts `rgb48be` working inputs to 8-bit `rgb24` for RIFE while retaining original anchors when needed.
+  4. **16-bit / Cut / Dedup Mapping & Unified CUDA RIFE + OpenProteus (`worker_rife.py`)**:
      - Pipes downscaled `64x40` `rgb24` frames to measure per-frame MAD, changed pixel ratio (`|dR|+|dG|+|dB| > 75`), and 64-bin L1 histogram distance to detect hard scene cuts (`cut_guard`) and duplicate runs (`dedup_enabled` for `Anime Dedup`).
-  5. **RIFE Execution (`rife-ncnn-vulkan.exe`)**:
-     - Runs batch interpolation (`-j 2:2:2 -f %08d.png`, `-z` Temporal TTA, `-u` auto-enabled for `> 1920x1080`), polling output `%08d.png` count every 250ms.
-     - Restores exact original source anchor PNGs (`idx * factor + 1`) and replaces transition spans across scene cuts cleanly with held pre-cut frames (no morphing across cuts, no dead tail duplicates).
-  6. **Lossless/Universal Final Encoding (`ffmpeg.exe`)**:
-     - Uses `-sws_flags spline+accurate_rnd+full_chroma_int`, optional gentle `cas=strength=0.10` finish when `detail_enhance` is active, and full BT.709 tags (`-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv`).
-     - **`h264_hw`** (`H.264` `.mp4` default): `h264_nvenc` (`-profile:v high -level 5.2|6.0 -pix_fmt yuv420p -preset p7 -tune hq -rc constqp -qp 4 -spatial-aq 1 -aq-strength 8 -qp_cb_offset -2 -qp_cr_offset -2 -bf 0 -g 48 -movflags +faststart`) -> `libx264` `-crf 6`. (Note: `-rc constqp -qp 4` avoids NVENC VBR throttling at 240–600fps, and High/yuv420p + `faststart` guarantees Windows Explorer thumbnails + AE import).
+     - Primary path (`rife-v4.26`, `rife-v4.22`, `rife-v4.18`, `rife-v4.6`): invokes `python -u engine/worker_rife.py` on PyTorch CUDA (`FP16`) with exact floating-point `timestep = step / factor` (`0` NCNN `-n` drift, `0` frozen tail duplicates), in-VRAM `OpenProteus Compact` neural detail restoration when `detail_enhance` is ON, `--tta` symmetric flow when `temporal_tta` is ON, scene-cut hold, and direct `rgb24` raw stream output (`final_seq.rgb`) for fast FFmpeg encoding.
+     - Fallback path (`rife-v4.13` / offline): recursive clean `2x` `rife-ncnn-vulkan.exe` passes (dropping the 1 duplicate tail clone per pass) with exact source anchor restoration.
+  5. **After Effects-Safe CFR Final Encoding (`ffmpeg.exe`)**:
+     - Uses `-sws_flags spline+accurate_rnd+full_chroma_int`, `-r <fps_rational> -fps_mode cfr`, full BT.709 color tags (`-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv`), `-af apad -t <exact_video_dur>` audio sync, and `safe_fps_cap = true` default (480fps max for smooth AE Time Remapping).
+     - **`h264_hw`** (`H.264` `.mp4` default): `h264_nvenc` (`-profile:v high -pix_fmt yuv420p -preset p7 -tune hq -rc constqp -qp 16 -qp_cb_offset -2 -qp_cr_offset -2 -bf 0 -g 30 -movflags +faststart`) -> `libx264` `-crf 14` (smooth ~40–65 Mbps `SSIM ~0.996` with instant random-frame Time Remap seeking in AE).
      - **`hevc_hw`** (`HEVC` `.mp4`): `hevc_nvenc` -> `hevc_amf` -> `hevc_qsv` -> `libx265`.
      - **`avi_lossless`** (`AVI Lossless` `.avi`): `utvideo -pix_fmt rgb24` (fallback `ffv1`) + `pcm_s16le`.
      - **`prores_422_hq`** (`ProRes 422` `.mov`): `prores_ks -profile:v 3 -pix_fmt yuv422p10le -colorspace bt709` + `pcm_s16le`.

@@ -266,7 +266,11 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
   };
 
   const srcFps = probe?.fps && probe.fps > 0.1 ? probe.fps : 60;
-  const computedOutFps = computeNtscOutputFps(srcFps, prefs.factor);
+  const effectiveFactor =
+    prefs.safeFpsCap && srcFps * prefs.factor > 480.05
+      ? Math.max(2, Math.floor(480.05 / srcFps))
+      : prefs.factor;
+  const computedOutFps = computeNtscOutputFps(srcFps, effectiveFactor);
   const encoderInfo = ENCODERS.find((e) => e.value === activeEncoder) || ENCODERS[0];
   const modelInfo = MODELS.find((m) => m.id === activeModel) || MODELS[0];
 
@@ -278,9 +282,9 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
 
   const predictedFilename = useMemo(() => {
     const fpsStr = formatFps(computedOutFps);
-    const base = `${resolvedSingleStem}-${prefs.factor}x-SVFI-${fpsStr}fps`;
+    const base = `${resolvedSingleStem}-${effectiveFactor}x-SVFI-${fpsStr}fps`;
     return activeEncoder === 'png_seq' ? `${base}/%08d.png` : `${base}.${encoderInfo.ext}`;
-  }, [resolvedSingleStem, prefs.factor, computedOutFps, activeEncoder, encoderInfo.ext]);
+  }, [resolvedSingleStem, effectiveFactor, computedOutFps, activeEncoder, encoderInfo.ext]);
 
   const makeRequest = (inputPath: string, customClipName: string, allowTrim: boolean): SvfiRequest => ({
     id: `svfi_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -304,7 +308,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
     detailEnhance: prefs.detailEnhance,
     removeCaptions: prefs.removeCaptions,
     keepAudio: prefs.keepAudio,
-    safeFpsCap: false,
+    safeFpsCap: prefs.safeFpsCap,
     trimEnabled: allowTrim && trimEnabled && !!probe?.duration,
     trimStart,
     trimEnd,
@@ -717,7 +721,11 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
             <div className="rq-card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span>MULTIPLIER</span>
               <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-secondary)' }}>
-                {probe ? `${prefs.factor}x → ${formatFps(computedOutFps)} fps` : `${prefs.factor}x selected`}
+                {probe
+                  ? effectiveFactor !== prefs.factor
+                    ? `${prefs.factor}x → ${effectiveFactor}x · ${formatFps(computedOutFps)} fps (Safe Cap)`
+                    : `${effectiveFactor}x → ${formatFps(computedOutFps)} fps`
+                  : `${prefs.factor}x selected`}
               </span>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, minmax(0, 1fr))', gap: '6px' }}>
@@ -894,7 +902,17 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                       variant="subtle"
                     />
                   </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '6px' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '6px' }}>
+                    <button
+                      type="button"
+                      aria-pressed={prefs.safeFpsCap}
+                      className={`rq-option-pill ${prefs.safeFpsCap ? 'on' : ''}`}
+                      title="Caps extreme outputs (e.g. 600–960 fps) cleanly at 480 fps so After Effects Time Remap never stalls"
+                      onClick={() => patchSvfi({ safeFpsCap: !prefs.safeFpsCap })}
+                    >
+                      <span>Safe 480fps Cap</span>
+                      <span className={`rq-status-dot ${prefs.safeFpsCap ? 'ready' : 'idle'}`} />
+                    </button>
                     <button
                       type="button"
                       aria-pressed={prefs.spatialTta}
@@ -979,10 +997,10 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
             <span>
               {sourceMode === 'folder'
                 ? folderVideos.length > 0
-                  ? `Interpolate ${folderVideos.length} Clips (${prefs.factor}x)`
+                  ? `Interpolate ${folderVideos.length} Clips (${effectiveFactor}x)`
                   : 'Select Folder to Interpolate'
                 : probe
-                  ? `Interpolate ${prefs.factor}x → ${formatFps(computedOutFps)} fps`
+                  ? `Interpolate ${effectiveFactor}x → ${formatFps(computedOutFps)} fps`
                   : 'Select Source Video'}
             </span>
           </button>
