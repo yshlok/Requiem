@@ -16,6 +16,7 @@ pub struct BinaryPaths {
     pub flow_exe: Option<PathBuf>,
     pub rife_model_dirs: Vec<PathBuf>,
     pub text_remove_script: PathBuf,
+    pub enhance_script: PathBuf,
     pub worker_script: PathBuf,
     pub models_dir: PathBuf,
     pub bin_dir: PathBuf,
@@ -128,6 +129,7 @@ pub async fn resolve_binaries() -> BinaryPaths {
     .collect();
 
     let text_remove_script = engine_root.join("worker_text_remove.py");
+    let enhance_script = engine_root.join("worker_enhance.py");
     let worker_script = engine_root.join("worker_separate.py");
 
     BinaryPaths {
@@ -139,6 +141,7 @@ pub async fn resolve_binaries() -> BinaryPaths {
         flow_exe,
         rife_model_dirs,
         text_remove_script,
+        enhance_script,
         worker_script,
         models_dir,
         bin_dir,
@@ -318,6 +321,13 @@ pub async fn get_engine_status() -> EngineStatus {
     cached_models.insert(
         "htdemucs_ft".to_string(),
         bins.models_dir.join("htdemucs_ft.yaml").exists(),
+    );
+    cached_models.insert(
+        "enhance".to_string(),
+        bins.models_dir
+            .join("enhance")
+            .join("2x_OpenProteus_Compact_i2_70K.pth")
+            .exists(),
     );
 
     let mut rife_models = Vec::new();

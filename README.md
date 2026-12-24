@@ -15,7 +15,7 @@ Designed for zero idle resource usage (~27–28 MB RAM at rest), no flashy accen
 2. **SVFI Interpolation** (`src/views/SvfiView.tsx`, `src-tauri/src/svfi.rs`)
    - Standalone **RIFE v4.26** (`rife-ncnn-vulkan`) frame interpolation (`2x`, `4x`, `8x`, `10x`, `12x`, `16x`) with exact NTSC frame-rate preservation, fast packet PTS trim seeking, `64x40` rawvideo scene-cut protection, and anime duplicate-frame smoothness collapsing.
    - Horizontal 16:9 playable `<video>` preview + **Full Folder** sequential batch interpolation.
-   - Optional **Enhance Details** (source deblocking + Contrast Adaptive Sharpening `cas`) and toggleable **Remove Captions & Text** (`engine/worker_text_remove.py` using RapidOCR + Big-LaMa CUDA inpainting before RIFE).
+   - Optional **Enhance Details** (`engine/worker_enhance.py` using `2x_OpenProteus_Compact_i2_70K` FP16 CUDA neural restoration before RIFE) and toggleable **Remove Captions & Text** (`engine/worker_text_remove.py` using RapidOCR + Big-LaMa CUDA inpainting before RIFE).
    - 6 focused output encoders (`H.264`, `HEVC`, `AVI Lossless` UtVideo, `ProRes 422`, `MOV`, `PNG Seq`) with visible Windows Explorer thumbnails and After Effects compatibility.
 3. **Vocal Remover** (`src/views/VocalRemoverView.tsx`, `src-tauri/src/separator.rs`, `engine/worker_separate.py`)
    - Stem separation (`mel_band_roformer`, `mdx_inst_hq`, `htdemucs_ft`) with a dedicated dual-stem waveform player (`src/components/DualStemPlayer.tsx`) and dedicated output directory (`separationDir`).

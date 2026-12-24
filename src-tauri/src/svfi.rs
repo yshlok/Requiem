@@ -458,6 +458,115 @@ fn make_event(
     }
 }
 
+struct PythonWorkerSpec<'a> {
+    job_id: &'a str,
+    python: &'a Path,
+    script: &'a Path,
+    args: &'a [&'a str],
+    default_stage: &'a str,
+    base_pct: f64,
+    span_pct: f64,
+}
+
+async fn run_python_progress_worker<F>(spec: PythonWorkerSpec<'_>, emit: &F) -> Result<(), String>
+where
+    F: Fn(JobEvent) + Send + Sync,
+{
+    let mut cmd = Command::new(spec.python);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.arg("-u").arg(spec.script.to_string_lossy().as_ref());
+    cmd.args(spec.args);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start worker {}: {e}", spec.script.display()))?;
+    if let Some(pid) = child.id() {
+        ACTIVE_SVFI_PID
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(spec.job_id.to_string(), pid);
+    }
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let err_fut = tokio::spawn(async move {
+        let mut lines = Vec::new();
+        if let Some(e) = stderr {
+            let mut r = BufReader::new(e).lines();
+            while let Ok(Some(l)) = r.next_line().await {
+                lines.push(l);
+            }
+        }
+        lines
+    });
+
+    if let Some(out) = stdout {
+        let mut r = BufReader::new(out).lines();
+        while let Ok(Some(line)) = r.next_line().await {
+            if CANCELLED_SVFI
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(spec.job_id)
+            {
+                let _ = cancel_svfi_job(spec.job_id).await;
+                return Err("Cancelled by user.".into());
+            }
+            if let Some(rest) = line.strip_prefix("[PROGRESS]") {
+                let parts: Vec<&str> = rest.splitn(3, '|').collect();
+                let sub_pct = parts
+                    .first()
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let stage_txt = parts.get(1).map(|s| s.trim()).unwrap_or(spec.default_stage);
+                let msg_txt = parts.get(2).map(|s| s.trim()).unwrap_or("");
+                let mapped_pct =
+                    spec.base_pct + (sub_pct.clamp(0.0, 100.0) / 100.0) * spec.span_pct;
+                emit(make_event(
+                    spec.job_id,
+                    "running",
+                    Some(mapped_pct),
+                    Some(stage_txt),
+                    if msg_txt.is_empty() {
+                        None
+                    } else {
+                        Some(msg_txt.to_string())
+                    },
+                ));
+            }
+        }
+    }
+
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    ACTIVE_SVFI_PID
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(spec.job_id);
+    let err_lines = err_fut.await.unwrap_or_default();
+    if CANCELLED_SVFI
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(spec.job_id)
+    {
+        return Err("Cancelled by user.".into());
+    }
+    if !status.success() {
+        let tail = err_lines
+            .into_iter()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        return Err(if tail.is_empty() {
+            format!("{} failed.", spec.default_stage)
+        } else {
+            tail
+        });
+    }
+    Ok(())
+}
+
 pub async fn run_svfi_job<F>(req: SvfiRequest, settings: AppSettings, emit: F)
 where
     F: Fn(JobEvent) + Send + Sync + 'static,
@@ -574,6 +683,7 @@ where
     let temp_root = std::env::temp_dir().join(format!("requiem_svfi_{}", req.id));
     let _temp_guard = TempGuard(temp_root.clone());
     let src_raw_dir = temp_root.join("src_raw");
+    let src_enh_dir = temp_root.join("src_enh");
     let src_8bit_dir = temp_root.join("src_8bit");
     let rife_in_dir = temp_root.join("rife_in");
     let rife_out_dir = temp_root.join("rife_out");
@@ -581,6 +691,7 @@ where
 
     for d in [
         &src_raw_dir,
+        &src_enh_dir,
         &src_8bit_dir,
         &rife_in_dir,
         &rife_out_dir,
@@ -688,21 +799,18 @@ where
     }
 
     let use_enhance = req.detail_enhance || req.deblock || req.cas_sharpen;
-    let extract_vf = if use_enhance {
-        "deblock=filter=weak:block=4,hqdn3d=0.8:0.8:1.5:1.5,format=pix_fmts=rgb24|rgb48be"
-    } else {
-        "format=pix_fmts=rgb24|rgb48be"
-    };
-
+    // Always extract crisp lossless frames with spline chroma upsampling (never pre-blur source frames!)
     ext_args.extend([
+        "-sws_flags".into(),
+        "spline+accurate_rnd+full_chroma_int".into(),
         "-vf".into(),
-        extract_vf.into(),
+        "format=pix_fmts=rgb24|rgb48be".into(),
         "-c:v".into(),
         "png".into(),
         "-fps_mode".into(),
         "passthrough".into(),
         "-compression_level".into(),
-        "1".into(),
+        "0".into(),
         src_raw_dir
             .join("frame_%08d.png")
             .to_string_lossy()
@@ -718,9 +826,11 @@ where
         });
     }
 
-    let mut raw_frames = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&src_raw_dir) {
-        let mut pairs: Vec<(u64, PathBuf)> = rd
+    let collect_raw_frames = |dir: &Path| -> Vec<PathBuf> {
+        let mut pairs: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
             .flatten()
             .filter_map(|e| {
                 let p = e.path();
@@ -731,8 +841,11 @@ where
             })
             .collect();
         pairs.sort_by_key(|(n, _)| *n);
-        raw_frames = pairs.into_iter().map(|(_, p)| p).collect();
-    }
+        pairs.into_iter().map(|(_, p)| p).collect()
+    };
+
+    let mut active_raw_dir = src_raw_dir.clone();
+    let mut raw_frames = collect_raw_frames(&active_raw_dir);
 
     if raw_frames.len() < 2 {
         return Err("Source video has fewer than 2 frames to interpolate.".into());
@@ -741,7 +854,7 @@ where
     let source_count = raw_frames.len();
     let has_exact_lookahead = trim_lookahead_used && source_count == trim_target_count + 1;
 
-    // 1b. Optional AI Caption & Watermark Removal (before RIFE interpolation)
+    // 1b. Optional AI Caption & Watermark Removal (before enhancement & RIFE interpolation)
     if req.remove_captions {
         let python = bins
             .python
@@ -754,96 +867,69 @@ where
         emit(make_event(
             &req.id,
             "running",
-            Some(10.0),
+            Some(8.0),
             Some("Scanning captions"),
             Some("Detecting and removing captions/text overlays before interpolation...".into()),
         ));
 
-        let mut tr_cmd = Command::new(&python);
-        tr_cmd.creation_flags(CREATE_NO_WINDOW);
-        tr_cmd.args([
-            "-u",
-            bins.text_remove_script.to_string_lossy().as_ref(),
-            "--input-dir",
-            src_raw_dir.to_string_lossy().as_ref(),
-        ]);
-        tr_cmd.stdout(Stdio::piped());
-        tr_cmd.stderr(Stdio::piped());
+        let in_dir_str = active_raw_dir.to_string_lossy().to_string();
+        run_python_progress_worker(
+            PythonWorkerSpec {
+                job_id: &req.id,
+                python: &python,
+                script: &bins.text_remove_script,
+                args: &["--input-dir", &in_dir_str],
+                default_stage: "Removing captions",
+                base_pct: 8.0,
+                span_pct: 7.0,
+            },
+            emit,
+        )
+        .await?;
+    }
 
-        let mut tr_child = tr_cmd
-            .spawn()
-            .map_err(|e| format!("Failed to start caption remover: {e}"))?;
-        if let Some(pid) = tr_child.id() {
-            ACTIVE_SVFI_PID
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(req.id.clone(), pid);
-        }
+    // 1c. Optional Neural GPU Detail Enhancement (OpenProteus Compact 2x -> antialiased 1x before RIFE)
+    let mut neural_enhanced = false;
+    if use_enhance {
+        if let Some(python) = bins.python.clone().filter(|_| bins.enhance_script.exists()) {
+            emit(make_event(
+                &req.id,
+                "running",
+                Some(15.0),
+                Some("Enhancing details"),
+                Some("Running OpenProteus neural detail restoration before RIFE...".into()),
+            ));
 
-        let tr_stdout = tr_child.stdout.take();
-        let tr_stderr = tr_child.stderr.take();
-        let err_fut = tokio::spawn(async move {
-            let mut lines = Vec::new();
-            if let Some(e) = tr_stderr {
-                let mut r = BufReader::new(e).lines();
-                while let Ok(Some(l)) = r.next_line().await {
-                    lines.push(l);
-                }
+            let in_dir_str = active_raw_dir.to_string_lossy().to_string();
+            let enh_dir_str = src_enh_dir.to_string_lossy().to_string();
+            run_python_progress_worker(
+                PythonWorkerSpec {
+                    job_id: &req.id,
+                    python: &python,
+                    script: &bins.enhance_script,
+                    args: &["--input-dir", &in_dir_str, "--output-dir", &enh_dir_str],
+                    default_stage: "Enhance Details",
+                    base_pct: 15.0,
+                    span_pct: 7.0,
+                },
+                emit,
+            )
+            .await?;
+
+            let enhanced_list = collect_raw_frames(&src_enh_dir);
+            if enhanced_list.len() == source_count {
+                raw_frames = enhanced_list;
+                active_raw_dir = src_enh_dir.clone();
+                neural_enhanced = true;
             }
-            lines
-        });
-
-        if let Some(out) = tr_stdout {
-            let mut r = BufReader::new(out).lines();
-            while let Ok(Some(line)) = r.next_line().await {
-                if CANCELLED_SVFI
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains(&req.id)
-                {
-                    let _ = cancel_svfi_job(&req.id).await;
-                    return Err("Cancelled by user.".into());
-                }
-                if let Some(rest) = line.strip_prefix("[PROGRESS]") {
-                    let parts: Vec<&str> = rest.splitn(3, '|').collect();
-                    let sub_pct = parts
-                        .first()
-                        .and_then(|s| s.trim().parse::<f64>().ok())
-                        .unwrap_or(0.0);
-                    let stage_txt = parts.get(1).map(|s| s.trim()).unwrap_or("Removing captions");
-                    let msg_txt = parts.get(2).map(|s| s.trim()).unwrap_or("");
-                    let mapped_pct = 10.0 + (sub_pct.clamp(0.0, 100.0) / 100.0) * 12.0;
-                    emit(make_event(
-                        &req.id,
-                        "running",
-                        Some(mapped_pct),
-                        Some(stage_txt),
-                        if msg_txt.is_empty() { None } else { Some(msg_txt.to_string()) },
-                    ));
-                }
-            }
-        }
-
-        let status = tr_child.wait().await.map_err(|e| e.to_string())?;
-        ACTIVE_SVFI_PID
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&req.id);
-        let err_lines = err_fut.await.unwrap_or_default();
-        if CANCELLED_SVFI
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&req.id)
-        {
-            return Err("Cancelled by user.".into());
-        }
-        if !status.success() {
-            let tail = err_lines.into_iter().rev().take(4).collect::<Vec<_>>().join(" | ");
-            return Err(if tail.is_empty() {
-                "Caption removal step failed.".into()
-            } else {
-                tail
-            });
+        } else {
+            emit(make_event(
+                &req.id,
+                "running",
+                Some(16.0),
+                Some("Enhancing details"),
+                Some("Python AI runtime unavailable; applying adaptive CAS detail polish on encode.".into()),
+            ));
         }
     }
 
@@ -853,20 +939,20 @@ where
         emit(make_event(
             &req.id,
             "running",
-            Some(12.0),
+            Some(22.0),
             Some("Converting 16-bit working copy"),
             Some("16-bit rgb48be source detected; preserving 16-bit anchors and creating 8-bit working frames for RIFE...".into()),
         ));
         let conv_args = vec![
             "-i".into(),
-            src_raw_dir
+            active_raw_dir
                 .join("frame_%08d.png")
                 .to_string_lossy()
                 .to_string(),
             "-pix_fmt".into(),
             "rgb24".into(),
             "-compression_level".into(),
-            "1".into(),
+            "0".into(),
             src_8bit_dir
                 .join("frame_%08d.png")
                 .to_string_lossy()
@@ -891,7 +977,7 @@ where
     emit(make_event(
         &req.id,
         "running",
-        Some(15.0),
+        Some(23.0),
         Some("Scanning scene cuts"),
         Some(format!(
             "Scanning 64x40 RGB rawvideo (cut sensitivity: {})...",
@@ -902,7 +988,7 @@ where
     let scan_dir = if is_16bit {
         &src_8bit_dir
     } else {
-        &src_raw_dir
+        &active_raw_dir
     };
     let scan_metrics =
         scan_frames_64x40(&req.id, &ffmpeg, scan_dir, &req.scene_sensitivity).await?;
@@ -1267,20 +1353,28 @@ where
 
     let mut vf_parts: Vec<String> = Vec::new();
     if use_enhance {
-        vf_parts.push("cas=strength=0.32".into());
+        let cas_str = if neural_enhanced { "0.10" } else { "0.18" };
+        vf_parts.push(format!("cas=strength={cas_str}"));
     }
     vf_parts.push("pad=ceil(iw/2)*2:ceil(ih/2)*2".into());
     vf_parts.push(
-        "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int".into(),
+        "scale=out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int".into(),
     );
     if let Some(ref tf) = target_fps_filter {
         vf_parts.push(tf.clone());
     }
     let vf_mp4 = vf_parts.join(",");
-    let vf_pro_avi = if use_enhance {
-        "cas=strength=0.32,pad=ceil(iw/2)*2:ceil(ih/2)*2".to_string()
+    let vf_avi = if use_enhance {
+        let cas_str = if neural_enhanced { "0.10" } else { "0.18" };
+        format!("cas=strength={cas_str},pad=ceil(iw/2)*2:ceil(ih/2)*2")
     } else {
         "pad=ceil(iw/2)*2:ceil(ih/2)*2".to_string()
+    };
+    let vf_prores = if use_enhance {
+        let cas_str = if neural_enhanced { "0.10" } else { "0.18" };
+        format!("cas=strength={cas_str},pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int")
+    } else {
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int".to_string()
     };
 
     let h264_level = if width <= 1920 && height <= 1080 && target_fps <= 480.0 {
@@ -1301,6 +1395,8 @@ where
                     "-c:v".into(), "hevc_nvenc".into(), "-profile:v".into(), prof_hevc.into(),
                     "-pix_fmt".into(), pix_hevc_nv.into(), "-preset".into(), "p7".into(),
                     "-tune".into(), "hq".into(), "-rc".into(), "constqp".into(), "-qp".into(), "4".into(),
+                    "-spatial-aq".into(), "1".into(), "-aq-strength".into(), "8".into(),
+                    "-qp_cb_offset".into(), "-2".into(), "-qp_cr_offset".into(), "-2".into(),
                     "-tag:v".into(), "hvc1".into(),
                 ]));
                 list.push(("hevc_amf", vec![
@@ -1331,7 +1427,11 @@ where
             "prores_422_hq" => {
                 list.push(("prores_ks", vec![
                     "-c:v".into(), "prores_ks".into(), "-profile:v".into(), "3".into(),
-                    "-pix_fmt".into(), "yuv422p10le".into(), "-colorspace".into(), "bt709".into(),
+                    "-pix_fmt".into(), "yuv422p10le".into(),
+                    "-colorspace".into(), "bt709".into(),
+                    "-color_primaries".into(), "bt709".into(),
+                    "-color_trc".into(), "bt709".into(),
+                    "-color_range".into(), "tv".into(),
                 ]));
             }
             "mov" | "lossless_rgb" => {
@@ -1340,6 +1440,8 @@ where
                     "-level".into(), h264_level.into(), "-pix_fmt".into(), "yuv420p".into(),
                     "-preset".into(), "p7".into(), "-tune".into(), "hq".into(),
                     "-rc".into(), "constqp".into(), "-qp".into(), "4".into(),
+                    "-spatial-aq".into(), "1".into(), "-aq-strength".into(), "8".into(),
+                    "-qp_cb_offset".into(), "-2".into(), "-qp_cr_offset".into(), "-2".into(),
                 ]));
                 list.push(("libx264", vec![
                     "-c:v".into(), "libx264".into(), "-profile:v".into(), "high".into(),
@@ -1355,13 +1457,15 @@ where
                 ]));
             }
             _ => {
-                // Default h264_hw: High Profile + yuv420p + Level 5.2/6.0 + constqp 4 + faststart
+                // Default h264_hw: High Profile + yuv420p + Level 5.2/6.0 + constqp 4 + AQ + faststart
                 // Guarantees visible Windows File Explorer thumbnails + Media Player + AE compatibility!
                 list.push(("h264_nvenc", vec![
                     "-c:v".into(), "h264_nvenc".into(), "-profile:v".into(), "high".into(),
                     "-level".into(), h264_level.into(), "-pix_fmt".into(), "yuv420p".into(),
                     "-preset".into(), "p7".into(), "-tune".into(), "hq".into(),
                     "-rc".into(), "constqp".into(), "-qp".into(), "4".into(),
+                    "-spatial-aq".into(), "1".into(), "-aq-strength".into(), "8".into(),
+                    "-qp_cb_offset".into(), "-2".into(), "-qp_cr_offset".into(), "-2".into(),
                 ]));
                 list.push(("libx264", vec![
                     "-c:v".into(), "libx264".into(), "-profile:v".into(), "high".into(),
@@ -1400,6 +1504,8 @@ where
 
         if !is_seq && matches!(req.encoder.as_str(), "h264_hw" | "hevc_hw" | "mov") {
             args.extend([
+                "-sws_flags".into(),
+                "spline+accurate_rnd+full_chroma_int".into(),
                 "-vf".into(),
                 vf_mp4.clone(),
                 "-bf".into(),
@@ -1408,11 +1514,24 @@ where
                 "48".into(),
                 "-colorspace".into(),
                 "bt709".into(),
+                "-color_primaries".into(),
+                "bt709".into(),
+                "-color_trc".into(),
+                "bt709".into(),
+                "-color_range".into(),
+                "tv".into(),
                 "-movflags".into(),
                 "+faststart".into(),
             ]);
+        } else if !is_seq && req.encoder == "prores_422_hq" {
+            args.extend([
+                "-sws_flags".into(),
+                "spline+accurate_rnd+full_chroma_int".into(),
+                "-vf".into(),
+                vf_prores.clone(),
+            ]);
         } else if !is_seq {
-            args.extend(["-vf".into(), vf_pro_avi.clone()]);
+            args.extend(["-vf".into(), vf_avi.clone()]);
         }
 
         args.extend(v_args);

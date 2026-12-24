@@ -21,6 +21,7 @@ This document explains the internal design of **Requiem** so developers and AI a
   - `flow_exe`: Prioritizes `engine/rife/rife-ncnn-vulkan.exe` (TNTwise 20250112 binary supporting `rife-v4.26`), falling back to `C:\Users\4real\Desktop\Scripts\Requiem-RIFE-Assets\flow.exe`.
   - `rife_model_dirs`: Collects models from both `engine/rife/model/` and `C:\Users\4real\Desktop\Scripts\Requiem-RIFE-Assets\model/`.
   - `text_remove_script`: `engine/worker_text_remove.py`.
+  - `enhance_script`: `engine/worker_enhance.py`.
 - `models.rs` & `settings.rs`:
   - `AppSettings` & `UiPreferences` persisted to `%APPDATA%\Requiem\settings.json` (plus `merge_defaults` forward-compatibility on load) and `history.json` for queue persistence.
   - Separate directories: `video_download_dir`, `audio_download_dir`, `svfi_dir`, `separation_dir`.
@@ -28,12 +29,12 @@ This document explains the internal design of **Requiem** so developers and AI a
 - `svfi.rs`: Full standalone SVFI interpolation pipeline behind `SVFI_QUEUE_LOCK` (sequential FIFO background worker queue supporting single clips and full-folder multi-job batching):
   1. **Probe & FPS Normalization**: `probe_media_file` detects exact NTSC cadence (`N * 1000 / 1001` for `24/30/48/60/90/120/240`) and preserves exact rational output frame rates.
   2. **Frame Extraction (`ffmpeg.exe`)**:
-     - Lossless PNG extraction (`format=pix_fmts=rgb24|rgb48be`, `-c:v png -fps_mode passthrough -compression_level 1`).
+     - Crisp lossless PNG extraction with spline chroma upsampling (`-sws_flags spline+accurate_rnd+full_chroma_int`, `format=pix_fmts=rgb24|rgb48be`, `-c:v png -fps_mode passthrough -compression_level 0`) — never pre-blurs source frames.
      - When `trim_enabled && first_frame >= 240` on seekable containers, uses fast `-c:v copy -f framehash -hash crc32 pipe:1` packet PTS calculation (`relSec`) so decoding starts right before the trim window.
      - Extracts `1` lookahead frame past trim end when trimming so the clip has **zero dead duplicate tail frames**.
-     - When `detail_enhance` is enabled, runs light pre-flow cleanup (`deblock=filter=weak:block=4,hqdn3d=0.8:0.8:1.5:1.5`).
-  3. **Optional Pre-RIFE Caption & Watermark Removal** (`req.remove_captions`):
-     - Invokes `python -u engine/worker_text_remove.py --input-dir <src_raw_dir>`, mapping `[PROGRESS]` output to `10%–22%` and registering child PID in `ACTIVE_SVFI_PID`.
+  3. **Optional Pre-RIFE Caption Removal & Neural Detail Enhancement** (`req.remove_captions`, `req.detail_enhance`):
+     - If `req.remove_captions` is ON: invokes `python -u engine/worker_text_remove.py --input-dir <active_raw_dir>`, mapping `[PROGRESS]` output to `8%–15%`.
+     - If `req.detail_enhance` is ON: invokes `python -u engine/worker_enhance.py` (`2x_OpenProteus_Compact_i2_70K.pth` FP16 CUDA `2x -> antialiased 1x` with tiled 4K VRAM safety and offline Rec.709 edge-preserving fallback) before `16->8bit` splitting, scene-cut scanning, and RIFE so optical flow tracks clean restored detail and exact enhanced anchors are preserved.
   4. **16-bit Split & `64x40` Cut/Dedup Scan**:
      - Converts `rgb48be` working inputs to 8-bit `rgb24` for RIFE while retaining original anchors when needed.
      - Pipes downscaled `64x40` `rgb24` frames to measure per-frame MAD, changed pixel ratio (`|dR|+|dG|+|dB| > 75`), and 64-bin L1 histogram distance to detect hard scene cuts (`cut_guard`) and duplicate runs (`dedup_enabled` for `Anime Dedup`).
@@ -41,8 +42,8 @@ This document explains the internal design of **Requiem** so developers and AI a
      - Runs batch interpolation (`-j 2:2:2 -f %08d.png`, `-z` Temporal TTA, `-u` auto-enabled for `> 1920x1080`), polling output `%08d.png` count every 250ms.
      - Restores exact original source anchor PNGs (`idx * factor + 1`) and replaces transition spans across scene cuts cleanly with held pre-cut frames (no morphing across cuts, no dead tail duplicates).
   6. **Lossless/Universal Final Encoding (`ffmpeg.exe`)**:
-     - Prepends `cas=strength=0.32` when `detail_enhance` is active.
-     - **`h264_hw`** (`H.264` `.mp4` default): `h264_nvenc` (`-profile:v high -level 5.2|6.0 -pix_fmt yuv420p -preset p7 -tune hq -rc constqp -qp 4 -bf 0 -g 48 -colorspace bt709 -movflags +faststart`) -> `libx264` `-crf 6`. (Note: `-rc constqp -qp 4` avoids NVENC VBR throttling at 240–600fps, and High/yuv420p + `faststart` guarantees Windows Explorer thumbnails + AE import).
+     - Uses `-sws_flags spline+accurate_rnd+full_chroma_int`, optional gentle `cas=strength=0.10` finish when `detail_enhance` is active, and full BT.709 tags (`-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv`).
+     - **`h264_hw`** (`H.264` `.mp4` default): `h264_nvenc` (`-profile:v high -level 5.2|6.0 -pix_fmt yuv420p -preset p7 -tune hq -rc constqp -qp 4 -spatial-aq 1 -aq-strength 8 -qp_cb_offset -2 -qp_cr_offset -2 -bf 0 -g 48 -movflags +faststart`) -> `libx264` `-crf 6`. (Note: `-rc constqp -qp 4` avoids NVENC VBR throttling at 240–600fps, and High/yuv420p + `faststart` guarantees Windows Explorer thumbnails + AE import).
      - **`hevc_hw`** (`HEVC` `.mp4`): `hevc_nvenc` -> `hevc_amf` -> `hevc_qsv` -> `libx265`.
      - **`avi_lossless`** (`AVI Lossless` `.avi`): `utvideo -pix_fmt rgb24` (fallback `ffv1`) + `pcm_s16le`.
      - **`prores_422_hq`** (`ProRes 422` `.mov`): `prores_ks -profile:v 3 -pix_fmt yuv422p10le -colorspace bt709` + `pcm_s16le`.

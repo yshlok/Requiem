@@ -816,7 +816,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                 type="button"
                 aria-pressed={prefs.detailEnhance}
                 className={`rq-option-pill ${prefs.detailEnhance ? 'on' : ''}`}
-                title="Cleans compression noise before RIFE & applies CAS edge sharpening"
+                title="OpenProteus Compact Neural GPU restoration — removes compression artifacts and restores crisp detail before RIFE"
                 onClick={() => patchSvfi({ detailEnhance: !prefs.detailEnhance, deblock: !prefs.detailEnhance, casSharpen: !prefs.detailEnhance })}
               >
                 <span>Enhance Details</span>
