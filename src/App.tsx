@@ -8,6 +8,7 @@ import type {
   AppView,
   DownloadFormat,
   DownloadRequest,
+  EncoderRequest,
   EngineStatus,
   JobEvent,
   MediaInspectResult,
@@ -69,6 +70,7 @@ function replaceSubtitleExtractor(subtitle: string, extractor: string): string {
   return [extractor, ...parts.slice(1)].join(' · ');
 }
 import { DownloaderView } from './views/DownloaderView';
+import { EncoderView } from './views/EncoderView';
 import { PatcherView } from './views/PatcherView';
 import { QueueView } from './views/QueueView';
 import { SettingsView } from './views/SettingsView';
@@ -86,6 +88,7 @@ const VALID_VIEWS: ReadonlyArray<AppView> = [
   'downloader',
   'svfi',
   'patcher',
+  'encoder',
   'vocal-remover',
   'queue',
   'settings',
@@ -101,6 +104,7 @@ export const App: React.FC = () => {
   const [incomingVocalFile, setIncomingVocalFile] = useState<string | null>(null);
   const [incomingSvfiFile, setIncomingSvfiFile] = useState<string | null>(null);
   const [incomingPatcherFile, setIncomingPatcherFile] = useState<string | null>(null);
+  const [incomingEncoderFile, setIncomingEncoderFile] = useState<string | null>(null);
 
   const [loadedStems, setLoadedStems] = useState<{
     vocalsPath?: string;
@@ -397,10 +401,29 @@ export const App: React.FC = () => {
     void requiemApi.jobs.startPatcher(req);
   }, [enqueueJob]);
 
+  const handleStartEncoder = useCallback((req: EncoderRequest, title: string) => {
+    const rateTxt = req.rateMode === 'bitrate' ? `${req.bitrateMbps} Mbps` : `RF ${req.crf}`;
+    enqueueJob({
+      id: req.id,
+      kind: 'encoder',
+      title,
+      subtitle: `Encoder · ${req.resolution.toUpperCase()} · ${rateTxt}`,
+      status: 'queued',
+      progress: 0,
+      stage: 'Queued',
+      sourceInputPath: req.inputPath,
+      outputDir: req.outputDir,
+      logs: [],
+      createdAt: Date.now(),
+    });
+    void requiemApi.jobs.startEncoder(req);
+  }, [enqueueJob]);
+
   const handleCancelJob = useCallback((job: QueueJob) => {
     if (job.kind === 'download') void requiemApi.jobs.cancelDownload(job.id);
     else if (job.kind === 'svfi') void requiemApi.jobs.cancelSvfi(job.id);
     else if (job.kind === 'patcher') void requiemApi.jobs.cancelPatcher(job.id);
+    else if (job.kind === 'encoder') void requiemApi.jobs.cancelEncoder(job.id);
     else if (job.kind === 'separation') void requiemApi.jobs.cancelSeparation(job.id);
     else if (job.kind === 'convert' || job.kind === 'clip') void requiemApi.jobs.cancelFfmpeg(job.id);
     else void requiemApi.jobs.cancelStudio(job.id);
@@ -433,6 +456,11 @@ export const App: React.FC = () => {
   const patcherJobs = useMemo(() => pickJobs('patcher'), [jobs]);
   const patcherQueuedCount = useMemo(
     () => jobs.filter((j) => j.kind === 'patcher' && j.status === 'queued').length,
+    [jobs]
+  );
+  const encoderJobs = useMemo(() => pickJobs('encoder'), [jobs]);
+  const encoderQueuedCount = useMemo(
+    () => jobs.filter((j) => j.kind === 'encoder' && j.status === 'queued').length,
     [jobs]
   );
   const sepJobs = useMemo(() => pickJobs('separation'), [jobs]);
@@ -484,7 +512,6 @@ export const App: React.FC = () => {
                 onClearIncomingFile={() => setIncomingSvfiFile(null)}
                 activeJob={svfiJobs.active}
                 queuedCount={svfiQueuedCount}
-                latestCompleted={svfiJobs.latest}
                 onStartSvfi={handleStartSvfi}
                 onCancelSvfi={(id) => void requiemApi.jobs.cancelSvfi(id)}
                 onNotify={(msg) => pushToast(msg)}
@@ -499,9 +526,22 @@ export const App: React.FC = () => {
                 onClearIncomingFile={() => setIncomingPatcherFile(null)}
                 activeJob={patcherJobs.active}
                 queuedCount={patcherQueuedCount}
-                latestCompleted={patcherJobs.latest}
                 onStartPatcher={handleStartPatcher}
                 onCancelPatcher={(id) => void requiemApi.jobs.cancelPatcher(id)}
+                onNotify={(msg) => pushToast(msg)}
+              />
+            )}
+
+            {view === 'encoder' && (
+              <EncoderView
+                settings={settings}
+                onUpdateSettings={updateSettings}
+                incomingFilePath={incomingEncoderFile}
+                onClearIncomingFile={() => setIncomingEncoderFile(null)}
+                activeJob={encoderJobs.active}
+                queuedCount={encoderQueuedCount}
+                onStartEncoder={handleStartEncoder}
+                onCancelEncoder={(id) => void requiemApi.jobs.cancelEncoder(id)}
                 onNotify={(msg) => pushToast(msg)}
               />
             )}
@@ -551,6 +591,10 @@ export const App: React.FC = () => {
                 onSendToPatcher={(p) => {
                   setIncomingPatcherFile(p);
                   handleSelectView('patcher');
+                }}
+                onSendToEncoder={(p) => {
+                  setIncomingEncoderFile(p);
+                  handleSelectView('encoder');
                 }}
                 onLoadStemsInPlayer={(job) => {
                   setLoadedStems({

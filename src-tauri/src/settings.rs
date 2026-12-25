@@ -1,8 +1,8 @@
 use crate::models::{
     AnalyzerPreferences, AppSettings, AutoCutPreferences, BgRemoverPreferences,
     CaptionsPreferences, ClipperPreferences, ConverterPreferences, DownloaderPreferences,
-    PatcherPreferences, QueueJob, SvfiPreferences, UiPreferences, VocalRemoverPreferences,
-    VoiceStudioPreferences,
+    EncoderPreferences, PatcherPreferences, QueueJob, SvfiPreferences, UiPreferences,
+    VocalRemoverPreferences, VoiceStudioPreferences,
 };
 use std::path::PathBuf;
 
@@ -34,6 +34,7 @@ pub fn default_settings() -> AppSettings {
     let audio_dir = root.join("Audio");
     let svfi_dir = root.join("Interpolation");
     let patcher_dir = root.join("Patcher");
+    let encoder_dir = root.join("Encoder");
     let sep_dir = root.join("Vocals");
     let conv_dir = root.join("Converted");
     let clip_dir = root.join("Clips");
@@ -48,6 +49,7 @@ pub fn default_settings() -> AppSettings {
         audio_download_dir: audio_dir.to_string_lossy().to_string(),
         svfi_dir: svfi_dir.to_string_lossy().to_string(),
         patcher_dir: patcher_dir.to_string_lossy().to_string(),
+        encoder_dir: encoder_dir.to_string_lossy().to_string(),
         separation_dir: sep_dir.to_string_lossy().to_string(),
         converter_dir: conv_dir.to_string_lossy().to_string(),
         clipper_dir: clip_dir.to_string_lossy().to_string(),
@@ -80,6 +82,7 @@ pub fn default_settings() -> AppSettings {
             },
             svfi: SvfiPreferences::default(),
             patcher: PatcherPreferences::default(),
+            encoder: EncoderPreferences::default(),
             converter: ConverterPreferences {
                 preset: "mp4_h264".into(),
                 resolution: "original".into(),

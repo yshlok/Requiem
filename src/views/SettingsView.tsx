@@ -32,6 +32,7 @@ type PathKey =
   | 'audioDownloadDir'
   | 'svfiDir'
   | 'patcherDir'
+  | 'encoderDir'
   | 'separationDir';
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -64,6 +65,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     { key: 'audioDownloadDir', label: 'Audio Downloads Folder' },
     { key: 'svfiDir', label: 'Interpolation Output Folder' },
     { key: 'patcherDir', label: 'Patcher Output Folder' },
+    { key: 'encoderDir', label: 'Encoder Output Folder' },
     { key: 'separationDir', label: 'Vocal Remover Output Folder' },
   ];
 

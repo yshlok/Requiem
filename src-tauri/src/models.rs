@@ -35,6 +35,10 @@ fn default_patcher_dir() -> String {
     default_dir_for("Patcher")
 }
 
+fn default_encoder_dir() -> String {
+    default_dir_for("Encoder")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloaderPreferences {
@@ -272,6 +276,28 @@ impl Default for PatcherPreferences {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EncoderPreferences {
+    pub preset: String,
+    pub resolution: String,
+    pub rate_mode: String,
+    pub crf: u32,
+    pub bitrate_mbps: f64,
+}
+
+impl Default for EncoderPreferences {
+    fn default() -> Self {
+        Self {
+            preset: "xw_tt".into(),
+            resolution: "1080p".into(),
+            rate_mode: "crf".into(),
+            crf: 12,
+            bitrate_mbps: 25.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiPreferences {
     pub active_view: String,
@@ -281,6 +307,8 @@ pub struct UiPreferences {
     pub svfi: SvfiPreferences,
     #[serde(default)]
     pub patcher: PatcherPreferences,
+    #[serde(default)]
+    pub encoder: EncoderPreferences,
     pub converter: ConverterPreferences,
     pub clipper: ClipperPreferences,
     #[serde(default)]
@@ -305,6 +333,8 @@ pub struct AppSettings {
     pub svfi_dir: String,
     #[serde(default = "default_patcher_dir")]
     pub patcher_dir: String,
+    #[serde(default = "default_encoder_dir")]
+    pub encoder_dir: String,
     pub separation_dir: String,
     pub converter_dir: String,
     pub clipper_dir: String,
@@ -456,6 +486,19 @@ pub struct PatcherRequest {
 }
 
 fn default_hdr_strength() -> String { "natural".into() }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EncoderRequest {
+    pub id: String,
+    pub input_path: String,
+    pub preset: String,
+    pub resolution: String,
+    pub rate_mode: String,
+    pub crf: u32,
+    pub bitrate_mbps: f64,
+    pub output_dir: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

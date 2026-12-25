@@ -2,6 +2,7 @@ import React from 'react';
 import {
   AudioLines,
   Download,
+  Gauge,
   Layers,
   Settings,
   ShieldCheck,
@@ -28,6 +29,7 @@ export const NavRail: React.FC<NavRailProps> = ({
     { id: 'downloader', label: 'Downloader', icon: <Download size={17} strokeWidth={1.8} /> },
     { id: 'svfi', label: 'Interpolation', icon: <Sparkles size={17} strokeWidth={1.8} /> },
     { id: 'patcher', label: 'Patcher', icon: <ShieldCheck size={17} strokeWidth={1.8} /> },
+    { id: 'encoder', label: 'Encoder', icon: <Gauge size={17} strokeWidth={1.8} /> },
     { id: 'vocal-remover', label: 'Vocal Remover', icon: <AudioLines size={17} strokeWidth={1.8} /> },
     {
       id: 'queue',

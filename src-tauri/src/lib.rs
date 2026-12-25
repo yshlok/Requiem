@@ -1,5 +1,6 @@
 mod binaries;
 mod downloader;
+mod encoder;
 mod media_tools;
 mod models;
 mod patcher;
@@ -10,8 +11,9 @@ mod svfi;
 
 use models::{
     AnalyzerRequest, AppSettings, AutoCutRequest, BgRemoverRequest, CaptionsRequest, ClipRequest,
-    ConvertRequest, DownloadRequest, EngineStatus, JobEvent, MediaInspectResult, MediaProbeResult,
-    PatcherRequest, QueueJob, SeparationRequest, SvfiRequest, VoiceProfile, VoiceStudioRequest,
+    ConvertRequest, DownloadRequest, EncoderRequest, EngineStatus, JobEvent, MediaInspectResult,
+    MediaProbeResult, PatcherRequest, QueueJob, SeparationRequest, SvfiRequest, VoiceProfile,
+    VoiceStudioRequest,
 };
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
@@ -473,6 +475,23 @@ async fn cancel_patcher_cmd(id: String) -> bool {
 }
 
 #[tauri::command]
+fn start_encoder_cmd(app: AppHandle, req: EncoderRequest) {
+    let cfg = settings_snapshot();
+    tauri::async_runtime::spawn(async move {
+        let app_clone = app.clone();
+        encoder::run_encoder_job(req, cfg, move |ev| {
+            emit_job(&app_clone, ev);
+        })
+        .await;
+    });
+}
+
+#[tauri::command]
+async fn cancel_encoder_cmd(id: String) -> bool {
+    encoder::cancel_encoder_job(&id).await
+}
+
+#[tauri::command]
 fn list_voice_profiles_cmd() -> Vec<VoiceProfile> {
     studio_tools::list_voice_profiles()
 }
@@ -546,6 +565,8 @@ pub fn run() {
             cancel_svfi_cmd,
             start_patcher_cmd,
             cancel_patcher_cmd,
+            start_encoder_cmd,
+            cancel_encoder_cmd,
             list_voice_profiles_cmd,
             delete_voice_profile_cmd,
             list_videos_in_folder_cmd

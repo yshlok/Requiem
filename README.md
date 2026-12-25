@@ -18,10 +18,12 @@ Designed for zero idle resource usage (~27–28 MB RAM at rest), no flashy accen
    - Interpolates in original untouched quality by default with visually lossless encoding (`constqp 4` NVENC / `crf 6` CPU / UtVideo AVI / ProRes 422), plus optional **Enhance Details** (`2x_OpenProteus_Compact_i2_70K`) and toggleable **Remove Captions & Text** (`worker_text_remove.py`) before RIFE.
 3. **Patcher** (`src/views/PatcherView.tsx`, `src-tauri/src/patcher.rs`, `engine/worker_patcher.py`, `engine/shore_patch_video.py`)
    - Local TikTok upload bypass engine with two modes: **No Compression 4K 120fps** (lossless stream copy + encoder SEI scrub + AAC side-stereo `ID_PCE` tail patch) and **HDR** (BT.709 SDR → 10-bit HEVC HDR10 BT.2020 PQ via 65³ LUT + Natural/Vivid presets + container patch).
-4. **Vocal Remover** (`src/views/VocalRemoverView.tsx`, `src-tauri/src/separator.rs`, `engine/worker_separate.py`)
+4. **Encoder** (`src/views/EncoderView.tsx`, `src-tauri/src/encoder.rs`)
+   - HandBrake-matched social media mastering (`XW - TT` 1080p RF 12 / `XW - IG` 4K RF 19) with aspect-ratio-preserving scaling across portrait/landscape/square (`2160x3840`, `3840x2160`, `1440x1440`), Constant Quality (RF) or Target Bitrate (Mbps) control, source FPS preservation, `keyint=30:min-keyint=15:ref=1:bframes=2:b-pyramid=none` x264 tuning, and 320k/48kHz AAC audio.
+5. **Vocal Remover** (`src/views/VocalRemoverView.tsx`, `src-tauri/src/separator.rs`, `engine/worker_separate.py`)
    - Stem separation (`mel_band_roformer` FP16 autocast CUDA, `mdx_inst_hq` DirectML ONNX, `htdemucs_ft`) with live download/chunk progress streaming, dual-stem waveform player, and dedicated output directory (`separationDir`).
-5. **Queue & Settings** (`src/views/QueueView.tsx`, `src/views/SettingsView.tsx`)
-   - Persistent job history, cross-tab routing (Downloader → Interpolation / Patcher / Vocal Remover), lazy on-demand output directories, and hardware status checks.
+6. **Queue & Settings** (`src/views/QueueView.tsx`, `src/views/SettingsView.tsx`)
+   - Persistent job history, cross-tab routing (Downloader → Interpolation / Patcher / Encoder / Vocal Remover), lazy on-demand output directories, and hardware status checks.
 
 ---
 

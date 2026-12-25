@@ -20,7 +20,6 @@ interface PatcherViewProps {
   onClearIncomingFile: () => void;
   activeJob: QueueJob | undefined;
   queuedCount: number;
-  latestCompleted: QueueJob | undefined;
   onStartPatcher: (req: PatcherRequest, title: string) => void;
   onCancelPatcher: (id: string) => void;
   onNotify: (msg: string) => void;
@@ -56,7 +55,6 @@ export const PatcherView: React.FC<PatcherViewProps> = ({
   onClearIncomingFile,
   activeJob,
   queuedCount,
-  latestCompleted,
   onStartPatcher,
   onCancelPatcher,
   onNotify,
@@ -172,14 +170,15 @@ export const PatcherView: React.FC<PatcherViewProps> = ({
           </p>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          {queuedCount > 0 && <span className="rq-meta-badge">{queuedCount} queued</span>}
-          <span className="rq-meta-badge">Shore Core Ready</span>
-        </div>
+        {queuedCount > 0 && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <span className="rq-meta-badge">{queuedCount} queued</span>
+          </div>
+        )}
       </div>
 
       <div className="rq-svfi-grid">
-        {/* Left Column: Preview + Folder & Primary CTA Below Preview */}
+        {/* Left Column: Preview Card + Separate Folder/CTA Container Below */}
         <div className="rq-col-stack">
           <section className="rq-card rq-stagger-1" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
             <div className="rq-card-title" style={{ marginBottom: 0 }}>
@@ -240,146 +239,110 @@ export const PatcherView: React.FC<PatcherViewProps> = ({
                 </div>
               </>
             )}
+          </section>
 
-            {/* Output Folder & Start Action Directly Below Preview */}
+          {/* Separate Container Below Preview: Output Folder & Start CTA */}
+          <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
             <div
               style={{
                 display: 'flex',
-                flexDirection: 'column',
-                gap: '10px',
-                paddingTop: '4px',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '8px',
+                backgroundColor: 'var(--bg-rail)',
+                borderRadius: 'var(--radius-control)',
+                padding: '8px 10px',
               }}
             >
-              <div
+              <span
+                className="mono"
                 style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '8px',
-                  backgroundColor: 'var(--bg-rail)',
-                  borderRadius: 'var(--radius-control)',
-                  padding: '8px 10px',
+                  fontSize: '11.5px',
+                  color: 'var(--ink-secondary)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
                 }}
+                title={settings.patcherDir}
               >
-                <span
-                  className="mono"
-                  style={{
-                    fontSize: '11.5px',
-                    color: 'var(--ink-secondary)',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
+                {settings.patcherDir}
+              </span>
+              <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="rq-btn-ghost"
+                  onClick={async () => {
+                    const picked = await requiemApi.fs.pickDirectory(settings.patcherDir);
+                    if (picked) {
+                      onUpdateSettings({ ...settings, patcherDir: picked });
+                    }
                   }}
-                  title={settings.patcherDir}
                 >
-                  {settings.patcherDir}
-                </span>
-                <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    className="rq-btn-ghost"
-                    onClick={async () => {
-                      const picked = await requiemApi.fs.pickDirectory(settings.patcherDir);
-                      if (picked) {
-                        onUpdateSettings({ ...settings, patcherDir: picked });
-                      }
-                    }}
-                  >
-                    Browse
-                  </button>
-                  <button
-                    type="button"
-                    className="rq-btn-ghost"
-                    title="Open Patcher Output Folder"
-                    onClick={() => void requiemApi.fs.openFolder(settings.patcherDir)}
-                  >
-                    <FolderOpen size={13} />
-                  </button>
+                  Browse
+                </button>
+                <button
+                  type="button"
+                  className="rq-btn-ghost"
+                  title="Open Patcher Output Folder"
+                  onClick={() => void requiemApi.fs.openFolder(settings.patcherDir)}
+                >
+                  <FolderOpen size={13} />
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="rq-btn-cta"
+              disabled={!probe || Boolean(limitWarning)}
+              onClick={handleStart}
+            >
+              <ShieldCheck size={15} />
+              <span>
+                {activeJob
+                  ? activeMode === 'hdr'
+                    ? 'Queue HDR Patch'
+                    : 'Queue Patch'
+                  : activeMode === 'hdr'
+                    ? 'Convert HDR & Patch Video'
+                    : 'Patch Video (Lossless)'}
+              </span>
+            </button>
+
+            {activeJob && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '4px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: '13px', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {activeJob.title}
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: 'var(--ink-secondary)' }}>
+                      {activeJob.stage}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span className="mono" style={{ fontSize: '12px' }}>
+                      {Math.round(activeJob.progress)}%
+                    </span>
+                    <button
+                      type="button"
+                      className="rq-btn-ghost"
+                      onClick={() => onCancelPatcher(activeJob.id)}
+                    >
+                      <Square size={12} />
+                      <span>Cancel</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="rq-progress-track is-running">
+                  <div
+                    className="rq-progress-fill"
+                    style={{ transform: `scaleX(${Math.max(0.02, activeJob.progress / 100)})` }}
+                  />
                 </div>
               </div>
-
-              <button
-                type="button"
-                className="rq-btn-cta"
-                disabled={!probe || Boolean(limitWarning)}
-                onClick={handleStart}
-              >
-                <ShieldCheck size={15} />
-                <span>
-                  {activeJob
-                    ? activeMode === 'hdr'
-                      ? 'Queue HDR Patch'
-                      : 'Queue Patch'
-                    : activeMode === 'hdr'
-                      ? 'Convert HDR & Patch Video'
-                      : 'Patch Video (Lossless)'}
-                </span>
-              </button>
-            </div>
+            )}
           </section>
-
-          {(activeJob || latestCompleted) && (
-            <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              {activeJob ? (
-                <>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: '13.5px', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                        {activeJob.title}
-                      </div>
-                      <div style={{ fontSize: '12px', color: 'var(--ink-secondary)' }}>
-                        {activeJob.stage}
-                      </div>
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <span className="mono" style={{ fontSize: '12px' }}>
-                        {Math.round(activeJob.progress)}%
-                      </span>
-                      <button
-                        type="button"
-                        className="rq-btn-ghost"
-                        onClick={() => onCancelPatcher(activeJob.id)}
-                      >
-                        <Square size={12} />
-                        <span>Cancel</span>
-                      </button>
-                    </div>
-                  </div>
-                  <div className="rq-progress-track is-running">
-                    <div
-                      className="rq-progress-fill"
-                      style={{ transform: `scaleX(${Math.max(0.02, activeJob.progress / 100)})` }}
-                    />
-                  </div>
-                </>
-              ) : (
-                latestCompleted && (
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: '13px', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                        {latestCompleted.title}
-                      </div>
-                      <div style={{ fontSize: '11.5px', color: 'var(--ink-secondary)' }}>
-                        {latestCompleted.status === 'completed'
-                          ? 'Ready for TikTok upload'
-                          : latestCompleted.error || latestCompleted.status}
-                      </div>
-                    </div>
-                    {latestCompleted.outputPath && (
-                      <button
-                        type="button"
-                        className="rq-btn-ghost"
-                        onClick={() => void requiemApi.fs.revealFile(latestCompleted.outputPath!)}
-                      >
-                        <FolderOpen size={13} />
-                        <span>Reveal</span>
-                      </button>
-                    )}
-                  </div>
-                )
-              )}
-            </section>
-          )}
         </div>
 
         {/* Right Column: Two Core Bypass Modes */}

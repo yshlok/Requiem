@@ -11,6 +11,7 @@ import type {
   ConvertRequest,
   CookieBrowser,
   DownloadRequest,
+  EncoderRequest,
   EngineStatus,
   JobEvent,
   MediaInspectResult,
@@ -127,6 +128,8 @@ export const requiemApi = {
     cancelSvfi: (id: string) => invoke<boolean>('cancel_svfi_cmd', { id }),
     startPatcher: (req: PatcherRequest) => invoke<void>('start_patcher_cmd', { req }),
     cancelPatcher: (id: string) => invoke<boolean>('cancel_patcher_cmd', { id }),
+    startEncoder: (req: EncoderRequest) => invoke<void>('start_encoder_cmd', { req }),
+    cancelEncoder: (id: string) => invoke<boolean>('cancel_encoder_cmd', { id }),
     onEvent: (cb: (ev: JobEvent) => void) => {
       let unlisten: (() => void) | undefined;
       void listen<JobEvent>('jobs:event', (ev) => cb(ev.payload)).then((fn) => {

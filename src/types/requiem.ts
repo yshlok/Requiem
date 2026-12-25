@@ -2,6 +2,7 @@ export type AppView =
   | 'downloader'
   | 'svfi'
   | 'patcher'
+  | 'encoder'
   | 'vocal-remover'
   | 'queue'
   | 'settings';
@@ -105,7 +106,19 @@ export interface PatcherPreferences {
   showLog: boolean;
 }
 
-export type QueueFilter = 'all' | 'active' | 'completed' | 'download' | 'svfi' | 'patcher' | 'separation';
+export type EncoderPreset = 'xw_tt' | 'xw_ig' | 'custom';
+export type EncoderResolution = '1080p' | '4k';
+export type EncoderRateMode = 'crf' | 'bitrate';
+
+export interface EncoderPreferences {
+  preset: EncoderPreset;
+  resolution: EncoderResolution;
+  rateMode: EncoderRateMode;
+  crf: number;
+  bitrateMbps: number;
+}
+
+export type QueueFilter = 'all' | 'active' | 'completed' | 'download' | 'svfi' | 'patcher' | 'encoder' | 'separation';
 
 export interface DownloaderPreferences {
   quality: QualityPreset;
@@ -191,6 +204,7 @@ export interface UiPreferences {
   downloader: DownloaderPreferences;
   svfi: SvfiPreferences;
   patcher: PatcherPreferences;
+  encoder: EncoderPreferences;
   vocalRemover: VocalRemoverPreferences;
   converter: ConverterPreferences;
   clipper: ClipperPreferences;
@@ -207,6 +221,7 @@ export interface AppSettings {
   audioDownloadDir: string;
   svfiDir: string;
   patcherDir: string;
+  encoderDir: string;
   separationDir: string;
   converterDir: string;
   clipperDir: string;
@@ -409,10 +424,22 @@ export interface PatcherRequest {
   outputDir?: string;
 }
 
+export interface EncoderRequest {
+  id: string;
+  inputPath: string;
+  preset: EncoderPreset;
+  resolution: EncoderResolution;
+  rateMode: EncoderRateMode;
+  crf: number;
+  bitrateMbps: number;
+  outputDir?: string;
+}
+
 export type JobKind =
   | 'download'
   | 'svfi'
   | 'patcher'
+  | 'encoder'
   | 'separation'
   | 'convert'
   | 'clip'

@@ -4,6 +4,7 @@ import {
   Check,
   Clock,
   FolderOpen,
+  Gauge,
   Play,
   ShieldCheck,
   Sparkles,
@@ -25,6 +26,7 @@ interface QueueViewProps {
   onSendToVocalRemover: (filePath: string) => void;
   onSendToSvfi: (filePath: string) => void;
   onSendToPatcher: (filePath: string) => void;
+  onSendToEncoder: (filePath: string) => void;
   onLoadStemsInPlayer: (job: QueueJob) => void;
 }
 
@@ -46,6 +48,7 @@ const FILTERS: Array<{ value: QueueFilter; label: string }> = [
   { value: 'download', label: 'Downloads' },
   { value: 'svfi', label: 'Interpolation' },
   { value: 'patcher', label: 'Patcher' },
+  { value: 'encoder', label: 'Encoder' },
   { value: 'separation', label: 'Vocals' },
 ];
 
@@ -60,6 +63,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
   onSendToVocalRemover,
   onSendToSvfi,
   onSendToPatcher,
+  onSendToEncoder,
   onLoadStemsInPlayer,
 }) => {
   const filtered = useMemo(() => {
@@ -69,6 +73,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
       if (filter === 'download') return j.kind === 'download';
       if (filter === 'svfi') return j.kind === 'svfi';
       if (filter === 'patcher') return j.kind === 'patcher';
+      if (filter === 'encoder') return j.kind === 'encoder';
       if (filter === 'separation') return j.kind === 'separation';
       return true;
     });
@@ -94,6 +99,8 @@ export const QueueView: React.FC<QueueViewProps> = ({
         return <Sparkles size={17} style={style} />;
       case 'patcher':
         return <ShieldCheck size={17} style={style} />;
+      case 'encoder':
+        return <Gauge size={17} style={style} />;
       default:
         return <AudioLines size={17} style={style} />;
     }
@@ -105,12 +112,12 @@ export const QueueView: React.FC<QueueViewProps> = ({
         <div>
           <h1 className="rq-page-title">Queue & Library</h1>
           <p className="rq-page-subtitle">
-            Manage active jobs and route finished media between Downloader, Interpolation, Patcher, and Vocal Remover
+            Manage active jobs and route finished media between Downloader, Interpolation, Patcher, Encoder, and Vocal Remover
           </p>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-          <div style={{ width: '480px' }}>
+          <div style={{ width: '540px' }}>
             <SegmentedControl options={FILTERS} value={filter} onChange={onChangeFilter} variant="subtle" />
           </div>
           {hasFinished && (
@@ -271,6 +278,14 @@ export const QueueView: React.FC<QueueViewProps> = ({
                           title="Send to Patcher"
                         >
                           <ShieldCheck size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="rq-btn-ghost"
+                          onClick={() => onSendToEncoder(job.outputPath!)}
+                          title="Send to Encoder"
+                        >
+                          <Gauge size={14} />
                         </button>
                         <button
                           type="button"

@@ -38,7 +38,6 @@ interface SvfiViewProps {
   onClearIncomingFile: () => void;
   activeJob: QueueJob | undefined;
   queuedCount: number;
-  latestCompleted: QueueJob | undefined;
   onStartSvfi: (req: SvfiRequest, fileName: string) => void;
   onCancelSvfi: (id: string) => void;
   onNotify: (msg: string) => void;
@@ -148,7 +147,6 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
   onClearIncomingFile,
   activeJob,
   queuedCount,
-  latestCompleted,
   onStartSvfi,
   onCancelSvfi,
   onNotify,
@@ -581,170 +579,141 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
               </div>
             )}
 
-            {/* Folder Selection & Primary CTA Directly Below Clip Preview */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', paddingTop: '4px' }}>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '8px',
-                  backgroundColor: 'var(--bg-rail)',
-                  borderRadius: 'var(--radius-control)',
-                  padding: '8px 10px',
-                }}
-              >
+            {/* Clip Output Label + Predicted Filename at original bottom position in Source Card */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingTop: '2px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                <span className="rq-card-title" style={{ marginBottom: 0 }}>CLIP</span>
                 <span
                   className="mono"
                   style={{
-                    fontSize: '11.5px',
+                    fontSize: '11px',
                     color: 'var(--ink-secondary)',
+                    maxWidth: '280px',
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
                   }}
-                  title={settings.svfiDir}
+                  title={predictedFilename}
                 >
-                  {settings.svfiDir}
+                  {sourceMode === 'folder' && !clipName.trim()
+                    ? `<clip>-${activeFactor}x-SVFI-${formatFps(computedOutFps)}fps.${encoderInfo.ext}`
+                    : predictedFilename}
                 </span>
-                <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    className="rq-btn-ghost"
-                    onClick={async () => {
-                      const picked = await requiemApi.fs.pickDirectory(settings.svfiDir);
-                      if (picked) {
-                        onUpdateSettings({ ...settings, svfiDir: picked });
-                      }
-                    }}
-                  >
-                    Browse
-                  </button>
-                  <button
-                    type="button"
-                    className="rq-btn-ghost"
-                    title="Open Interpolation Output Folder"
-                    onClick={() => void requiemApi.fs.openFolder(settings.svfiDir)}
-                  >
-                    <FolderOpen size={13} />
-                  </button>
-                </div>
               </div>
-
-              <button
-                type="button"
-                className="rq-btn-cta"
-                disabled={!canStart}
-                onClick={handleInterpolate}
-              >
-                <Sparkles size={15} />
-                <span>
-                  {sourceMode === 'folder'
-                    ? folderVideos.length > 0
-                      ? `Interpolate ${folderVideos.length} Clips (${effectiveFactor}x)`
-                      : 'Select Folder to Interpolate'
-                    : probe
-                      ? `Interpolate ${effectiveFactor}x → ${formatFps(computedOutFps)} fps`
-                      : 'Select Source Video'}
-                </span>
-              </button>
+              <input
+                className="rq-input mono"
+                value={clipName}
+                onChange={(e) => setClipName(e.target.value)}
+              />
             </div>
           </section>
 
-          {/* Active / Recent Progress Strip (Process Log removed) */}
-          {(activeJob || latestCompleted) && (
-            <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              {activeJob ? (
-                <>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: '13.5px', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                        {activeJob.title}
-                      </div>
-                      <div style={{ fontSize: '12px', color: 'var(--ink-secondary)' }}>
-                        {activeJob.stage}
-                      </div>
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <span className="mono" style={{ fontSize: '12px' }}>
-                        {Math.round(activeJob.progress)}%
-                      </span>
-                      <button
-                        type="button"
-                        className="rq-btn-ghost"
-                        onClick={() => onCancelSvfi(activeJob.id)}
-                      >
-                        <Square size={12} />
-                        <span>Cancel</span>
-                      </button>
-                    </div>
-                  </div>
-                  <div className="rq-progress-track is-running">
-                    <div
-                      className="rq-progress-fill"
-                      style={{ transform: `scaleX(${Math.max(0.02, activeJob.progress / 100)})` }}
-                    />
-                  </div>
-                </>
-              ) : (
-                latestCompleted && (
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: '13px', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                        {latestCompleted.title}
-                      </div>
-                      <div style={{ fontSize: '11.5px', color: latestCompleted.status === 'failed' ? 'var(--ink-secondary)' : 'var(--ink-muted)' }}>
-                        {latestCompleted.status === 'completed'
-                          ? 'Ready for editing'
-                          : latestCompleted.error || latestCompleted.status}
-                      </div>
-                    </div>
-                    {latestCompleted.outputPath && (
-                      <button
-                        type="button"
-                        className="rq-btn-ghost"
-                        onClick={() => void requiemApi.fs.revealFile(latestCompleted.outputPath!)}
-                      >
-                        <FolderOpen size={13} />
-                        <span>Reveal</span>
-                      </button>
-                    )}
-                  </div>
-                )
-              )}
-            </section>
-          )}
-        </div>
-
-        {/* RIGHT COLUMN: Clean Clip Field, Engine, Multiplier, Encoder & Quality Switches */}
-        <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
-          {/* Clip Output Label + Predicted Filename */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-              <span className="rq-card-title" style={{ marginBottom: 0 }}>CLIP</span>
+          {/* Separate Container Below Preview: Output Folder & Primary Start CTA */}
+          <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '8px',
+                backgroundColor: 'var(--bg-rail)',
+                borderRadius: 'var(--radius-control)',
+                padding: '8px 10px',
+              }}
+            >
               <span
                 className="mono"
                 style={{
-                  fontSize: '11px',
+                  fontSize: '11.5px',
                   color: 'var(--ink-secondary)',
-                  maxWidth: '280px',
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
                   whiteSpace: 'nowrap',
                 }}
-                title={predictedFilename}
+                title={settings.svfiDir}
               >
-                {sourceMode === 'folder' && !clipName.trim()
-                  ? `<clip>-${activeFactor}x-SVFI-${formatFps(computedOutFps)}fps.${encoderInfo.ext}`
-                  : predictedFilename}
+                {settings.svfiDir}
               </span>
+              <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="rq-btn-ghost"
+                  onClick={async () => {
+                    const picked = await requiemApi.fs.pickDirectory(settings.svfiDir);
+                    if (picked) {
+                      onUpdateSettings({ ...settings, svfiDir: picked });
+                    }
+                  }}
+                >
+                  Browse
+                </button>
+                <button
+                  type="button"
+                  className="rq-btn-ghost"
+                  title="Open Interpolation Output Folder"
+                  onClick={() => void requiemApi.fs.openFolder(settings.svfiDir)}
+                >
+                  <FolderOpen size={13} />
+                </button>
+              </div>
             </div>
-            <input
-              className="rq-input mono"
-              value={clipName}
-              onChange={(e) => setClipName(e.target.value)}
-            />
-          </div>
+
+            <button
+              type="button"
+              className="rq-btn-cta"
+              disabled={!canStart}
+              onClick={handleInterpolate}
+            >
+              <Sparkles size={15} />
+              <span>
+                {sourceMode === 'folder'
+                  ? folderVideos.length > 0
+                    ? `Interpolate ${folderVideos.length} Clips (${effectiveFactor}x)`
+                    : 'Select Folder to Interpolate'
+                  : probe
+                    ? `Interpolate ${effectiveFactor}x → ${formatFps(computedOutFps)} fps`
+                    : 'Select Source Video'}
+              </span>
+            </button>
+
+            {activeJob && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '4px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: '13px', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {activeJob.title}
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: 'var(--ink-secondary)' }}>
+                      {activeJob.stage}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span className="mono" style={{ fontSize: '12px' }}>
+                      {Math.round(activeJob.progress)}%
+                    </span>
+                    <button
+                      type="button"
+                      className="rq-btn-ghost"
+                      onClick={() => onCancelSvfi(activeJob.id)}
+                    >
+                      <Square size={12} />
+                      <span>Cancel</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="rq-progress-track is-running">
+                  <div
+                    className="rq-progress-fill"
+                    style={{ transform: `scaleX(${Math.max(0.02, activeJob.progress / 100)})` }}
+                  />
+                </div>
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* RIGHT COLUMN: Interpolation Engine, Multiplier, Encoder & Quality Switches */}
+        <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
 
           {/* 1. Interpolation Model */}
           <div>
