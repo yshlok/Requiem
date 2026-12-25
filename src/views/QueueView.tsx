@@ -5,6 +5,7 @@ import {
   Clock,
   FolderOpen,
   Play,
+  ShieldCheck,
   Sparkles,
   Square,
   Trash2,
@@ -23,6 +24,7 @@ interface QueueViewProps {
   onClearCompleted: () => void;
   onSendToVocalRemover: (filePath: string) => void;
   onSendToSvfi: (filePath: string) => void;
+  onSendToPatcher: (filePath: string) => void;
   onLoadStemsInPlayer: (job: QueueJob) => void;
 }
 
@@ -42,7 +44,8 @@ const FILTERS: Array<{ value: QueueFilter; label: string }> = [
   { value: 'active', label: 'Active' },
   { value: 'completed', label: 'Done' },
   { value: 'download', label: 'Downloads' },
-  { value: 'svfi', label: 'SVFI' },
+  { value: 'svfi', label: 'Interpolation' },
+  { value: 'patcher', label: 'Patcher' },
   { value: 'separation', label: 'Vocals' },
 ];
 
@@ -56,6 +59,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
   onClearCompleted,
   onSendToVocalRemover,
   onSendToSvfi,
+  onSendToPatcher,
   onLoadStemsInPlayer,
 }) => {
   const filtered = useMemo(() => {
@@ -64,6 +68,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
       if (filter === 'completed') return j.status === 'completed';
       if (filter === 'download') return j.kind === 'download';
       if (filter === 'svfi') return j.kind === 'svfi';
+      if (filter === 'patcher') return j.kind === 'patcher';
       if (filter === 'separation') return j.kind === 'separation';
       return true;
     });
@@ -87,6 +92,8 @@ export const QueueView: React.FC<QueueViewProps> = ({
     switch (job.kind) {
       case 'svfi':
         return <Sparkles size={17} style={style} />;
+      case 'patcher':
+        return <ShieldCheck size={17} style={style} />;
       default:
         return <AudioLines size={17} style={style} />;
     }
@@ -98,12 +105,12 @@ export const QueueView: React.FC<QueueViewProps> = ({
         <div>
           <h1 className="rq-page-title">Queue & Library</h1>
           <p className="rq-page-subtitle">
-            Manage active jobs and route finished media between Downloader, SVFI, and Vocal Remover
+            Manage active jobs and route finished media between Downloader, Interpolation, Patcher, and Vocal Remover
           </p>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-          <div style={{ width: '400px' }}>
+          <div style={{ width: '480px' }}>
             <SegmentedControl options={FILTERS} value={filter} onChange={onChangeFilter} variant="subtle" />
           </div>
           {hasFinished && (
@@ -253,9 +260,17 @@ export const QueueView: React.FC<QueueViewProps> = ({
                           type="button"
                           className="rq-btn-ghost"
                           onClick={() => onSendToSvfi(job.outputPath!)}
-                          title="Send to SVFI"
+                          title="Send to Interpolation"
                         >
                           <Sparkles size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="rq-btn-ghost"
+                          onClick={() => onSendToPatcher(job.outputPath!)}
+                          title="Send to Patcher"
+                        >
+                          <ShieldCheck size={14} />
                         </button>
                         <button
                           type="button"

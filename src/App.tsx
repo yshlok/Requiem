@@ -11,6 +11,7 @@ import type {
   EngineStatus,
   JobEvent,
   MediaInspectResult,
+  PatcherRequest,
   QualityPreset,
   QueueJob,
   SeparationRequest,
@@ -68,6 +69,7 @@ function replaceSubtitleExtractor(subtitle: string, extractor: string): string {
   return [extractor, ...parts.slice(1)].join(' · ');
 }
 import { DownloaderView } from './views/DownloaderView';
+import { PatcherView } from './views/PatcherView';
 import { QueueView } from './views/QueueView';
 import { SettingsView } from './views/SettingsView';
 import { SvfiView } from './views/SvfiView';
@@ -83,6 +85,7 @@ interface ToastItem {
 const VALID_VIEWS: ReadonlyArray<AppView> = [
   'downloader',
   'svfi',
+  'patcher',
   'vocal-remover',
   'queue',
   'settings',
@@ -97,6 +100,7 @@ export const App: React.FC = () => {
 
   const [incomingVocalFile, setIncomingVocalFile] = useState<string | null>(null);
   const [incomingSvfiFile, setIncomingSvfiFile] = useState<string | null>(null);
+  const [incomingPatcherFile, setIncomingPatcherFile] = useState<string | null>(null);
 
   const [loadedStems, setLoadedStems] = useState<{
     vocalsPath?: string;
@@ -363,7 +367,7 @@ export const App: React.FC = () => {
       id: req.id,
       kind: 'svfi',
       title: clipTitle,
-      subtitle: `SVFI · ${req.factor}x · ${req.encoder.toUpperCase()}${capTag}${enhTag}`,
+      subtitle: `Interpolation · ${req.factor}x · ${req.encoder.toUpperCase()}${capTag}${enhTag}`,
       status: 'queued',
       progress: 0,
       stage: 'Queued',
@@ -375,9 +379,28 @@ export const App: React.FC = () => {
     void requiemApi.jobs.startSvfi(req);
   }, [enqueueJob]);
 
+  const handleStartPatcher = useCallback((req: PatcherRequest, title: string) => {
+    const modeLabel = req.mode === 'hdr' ? `HDR ${req.hdrStrength.toUpperCase()}` : 'NO COMPRESSION 4K120';
+    enqueueJob({
+      id: req.id,
+      kind: 'patcher',
+      title,
+      subtitle: `Patcher · ${modeLabel}`,
+      status: 'queued',
+      progress: 0,
+      stage: 'Queued',
+      sourceInputPath: req.inputPath,
+      outputDir: req.outputDir,
+      logs: [],
+      createdAt: Date.now(),
+    });
+    void requiemApi.jobs.startPatcher(req);
+  }, [enqueueJob]);
+
   const handleCancelJob = useCallback((job: QueueJob) => {
     if (job.kind === 'download') void requiemApi.jobs.cancelDownload(job.id);
     else if (job.kind === 'svfi') void requiemApi.jobs.cancelSvfi(job.id);
+    else if (job.kind === 'patcher') void requiemApi.jobs.cancelPatcher(job.id);
     else if (job.kind === 'separation') void requiemApi.jobs.cancelSeparation(job.id);
     else if (job.kind === 'convert' || job.kind === 'clip') void requiemApi.jobs.cancelFfmpeg(job.id);
     else void requiemApi.jobs.cancelStudio(job.id);
@@ -405,6 +428,11 @@ export const App: React.FC = () => {
   const svfiJobs = useMemo(() => pickJobs('svfi'), [jobs]);
   const svfiQueuedCount = useMemo(
     () => jobs.filter((j) => j.kind === 'svfi' && j.status === 'queued').length,
+    [jobs]
+  );
+  const patcherJobs = useMemo(() => pickJobs('patcher'), [jobs]);
+  const patcherQueuedCount = useMemo(
+    () => jobs.filter((j) => j.kind === 'patcher' && j.status === 'queued').length,
     [jobs]
   );
   const sepJobs = useMemo(() => pickJobs('separation'), [jobs]);
@@ -463,6 +491,21 @@ export const App: React.FC = () => {
               />
             )}
 
+            {view === 'patcher' && (
+              <PatcherView
+                settings={settings}
+                onUpdateSettings={updateSettings}
+                incomingFilePath={incomingPatcherFile}
+                onClearIncomingFile={() => setIncomingPatcherFile(null)}
+                activeJob={patcherJobs.active}
+                queuedCount={patcherQueuedCount}
+                latestCompleted={patcherJobs.latest}
+                onStartPatcher={handleStartPatcher}
+                onCancelPatcher={(id) => void requiemApi.jobs.cancelPatcher(id)}
+                onNotify={(msg) => pushToast(msg)}
+              />
+            )}
+
             {view === 'vocal-remover' && (
               <VocalRemoverView
                 settings={settings}
@@ -504,6 +547,10 @@ export const App: React.FC = () => {
                 onSendToSvfi={(p) => {
                   setIncomingSvfiFile(p);
                   handleSelectView('svfi');
+                }}
+                onSendToPatcher={(p) => {
+                  setIncomingPatcherFile(p);
+                  handleSelectView('patcher');
                 }}
                 onLoadStemsInPlayer={(job) => {
                   setLoadedStems({

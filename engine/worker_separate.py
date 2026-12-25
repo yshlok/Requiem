@@ -5,7 +5,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+
+NO_WINDOWS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 MODEL_MAP = {
     "mel_band_roformer": "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt",
@@ -20,9 +23,75 @@ def emit(payload: dict) -> None:
 
 
 def run_ffmpeg(cmd: list[str]) -> None:
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=NO_WINDOWS_FLAGS,
+    )
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"FFmpeg exited with code {proc.returncode}")
+
+
+def install_tqdm_progress_hook(phase_state: dict) -> None:
+    """Forwards audio-separator tqdm download/inference updates as live JSON progress."""
+    try:
+        import tqdm as tqdm_pkg
+        import tqdm.auto as tqdm_auto
+        import tqdm.std as tqdm_std
+    except Exception:
+        return
+
+    base_tqdm = tqdm_std.tqdm
+
+    class RequiemTqdm(base_tqdm):
+        def __init__(self, *args, **kwargs):
+            self._rq_last_emit = 0.0
+            super().__init__(*args, **kwargs)
+
+        def update(self, n=1):
+            res = super().update(n)
+            self._emit_rq_progress()
+            return res
+
+        def _emit_rq_progress(self, force: bool = False) -> None:
+            now = time.monotonic()
+            if not force and (now - self._rq_last_emit) < 0.35:
+                return
+            total = self.total or 0
+            if total <= 0:
+                return
+            frac = max(0.0, min(1.0, float(self.n) / float(total)))
+            self._rq_last_emit = now
+            pct = phase_state["base"] + frac * phase_state["span"]
+            if phase_state["mode"] == "download":
+                mb_done = self.n / (1024 * 1024)
+                mb_tot = total / (1024 * 1024)
+                msg = (
+                    f"Downloading model weights: {frac * 100:.0f}% ({mb_done:.0f} / {mb_tot:.0f} MB)"
+                    if mb_tot >= 2.0
+                    else f"Downloading model config ({frac * 100:.0f}%)..."
+                )
+            else:
+                msg = f"Separating chunk {int(self.n)}/{int(total)} ({frac * 100:.0f}%)"
+            emit({
+                "type": "progress",
+                "percent": round(pct, 1),
+                "stage": phase_state["stage"],
+                "message": msg,
+            })
+
+        def close(self):
+            try:
+                if self.total and self.n >= self.total:
+                    self._emit_rq_progress(force=True)
+            finally:
+                super().close()
+
+    tqdm_pkg.tqdm = RequiemTqdm
+    tqdm_auto.tqdm = RequiemTqdm
+    tqdm_std.tqdm = RequiemTqdm
 
 
 def main() -> int:
@@ -67,7 +136,10 @@ def main() -> int:
             str(work_input),
         ])
 
-        emit({"type": "progress", "percent": 22, "stage": "Loading AI model", "message": f"Preparing {model_filename} (first run downloads model weights)..."})
+        emit({"type": "progress", "percent": 22, "stage": "Loading AI model", "message": f"Preparing {model_filename}..."})
+
+        phase_state = {"mode": "download", "base": 22.0, "span": 21.0, "stage": "Downloading AI model"}
+        install_tqdm_progress_hook(phase_state)
 
         import onnxruntime as ort
         import torch
@@ -77,28 +149,36 @@ def main() -> int:
         overlap_mdx = 0.25 if args.quality != "max" else 0.5
         seg_mdx = 256 if args.quality != "max" else 512
 
-        use_dml = args.gpu_mode in ("auto", "directml") and "DmlExecutionProvider" in ort.get_available_providers()
+        want_gpu = args.gpu_mode != "cpu"
+        use_cuda = want_gpu and args.gpu_mode in ("auto", "cuda") and torch.cuda.is_available()
+        has_dml = "DmlExecutionProvider" in ort.get_available_providers()
+        use_dml = want_gpu and args.gpu_mode in ("auto", "directml") and has_dml
 
         separator = Separator(
             output_dir=str(tmp_dir),
             model_file_dir=str(models_dir),
             output_format="WAV",
             normalization_threshold=0.9 if args.normalize else 1.0,
+            use_autocast=use_cuda,
             use_directml=use_dml,
             mdx_params={"hop_length": 1024, "segment_size": seg_mdx, "overlap": overlap_mdx, "batch_size": 1, "enable_denoise": False},
             mdxc_params={"segment_size": 256, "override_model_segment_size": False, "batch_size": 1, "overlap": overlap_mdxc, "pitch_shift": 0},
         )
 
-        # Enforce user GPU preference cleanly
+        # Enforce user GPU preference cleanly (and always give ONNX models DirectML when CUDA EP is absent)
         if args.gpu_mode == "cpu":
             separator.torch_device = torch.device("cpu")
             separator.onnx_execution_provider = ["CPUExecutionProvider"]
-        elif use_dml and not torch.cuda.is_available():
+        elif has_dml and "CUDAExecutionProvider" not in ort.get_available_providers():
             separator.onnx_execution_provider = ["DmlExecutionProvider", "CPUExecutionProvider"]
 
-        emit({"type": "log", "message": f"Providers -> Torch: {separator.torch_device}, ONNX: {separator.onnx_execution_provider}"})
+        emit({"type": "log", "message": f"Providers -> Torch: {separator.torch_device} (autocast={use_cuda}), ONNX: {separator.onnx_execution_provider}"})
         separator.load_model(model_filename=model_filename)
 
+        phase_state["mode"] = "separate"
+        phase_state["base"] = 45.0
+        phase_state["span"] = 36.0
+        phase_state["stage"] = "Separating stems"
         emit({"type": "progress", "percent": 45, "stage": "Separating stems", "message": "Running neural separation pass..."})
         raw_outputs = separator.separate(str(work_input))
         emit({"type": "progress", "percent": 82, "stage": "Encoding stems", "message": "Finalizing stems..."})

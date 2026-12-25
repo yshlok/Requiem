@@ -31,6 +31,7 @@ type PathKey =
   | 'videoDownloadDir'
   | 'audioDownloadDir'
   | 'svfiDir'
+  | 'patcherDir'
   | 'separationDir';
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -61,7 +62,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const pathRows: Array<{ key: PathKey; label: string }> = [
     { key: 'videoDownloadDir', label: 'Video Downloads Folder' },
     { key: 'audioDownloadDir', label: 'Audio Downloads Folder' },
-    { key: 'svfiDir', label: 'SVFI Output Folder' },
+    { key: 'svfiDir', label: 'Interpolation Output Folder' },
+    { key: 'patcherDir', label: 'Patcher Output Folder' },
     { key: 'separationDir', label: 'Vocal Remover Output Folder' },
   ];
 
@@ -226,11 +228,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 : 'Checking...',
             },
             {
-              name: 'RIFE SVFI',
+              name: 'RIFE Interpolation',
               ready: engineStatus?.rifeReady ?? false,
               detail: engineStatus?.rifeReady
-                ? `${engineStatus.rifeModels.length} Vulkan models`
-                : 'flow.exe missing',
+                ? `${engineStatus.rifeModels.length} Vulkan + CUDA models`
+                : 'RIFE engine missing',
             },
             {
               name: 'AI Engine',

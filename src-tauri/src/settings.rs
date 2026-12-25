@@ -1,7 +1,8 @@
 use crate::models::{
     AnalyzerPreferences, AppSettings, AutoCutPreferences, BgRemoverPreferences,
     CaptionsPreferences, ClipperPreferences, ConverterPreferences, DownloaderPreferences,
-    QueueJob, SvfiPreferences, UiPreferences, VocalRemoverPreferences, VoiceStudioPreferences,
+    PatcherPreferences, QueueJob, SvfiPreferences, UiPreferences, VocalRemoverPreferences,
+    VoiceStudioPreferences,
 };
 use std::path::PathBuf;
 
@@ -31,7 +32,8 @@ pub fn default_settings() -> AppSettings {
     let root = downloads.join("Requiem");
     let video_dir = root.join("Videos");
     let audio_dir = root.join("Audio");
-    let svfi_dir = root.join("SVFI");
+    let svfi_dir = root.join("Interpolation");
+    let patcher_dir = root.join("Patcher");
     let sep_dir = root.join("Vocals");
     let conv_dir = root.join("Converted");
     let clip_dir = root.join("Clips");
@@ -41,17 +43,11 @@ pub fn default_settings() -> AppSettings {
     let bg_dir = root.join("Matting");
     let ac_dir = root.join("AutoCut");
 
-    for d in [
-        &video_dir, &audio_dir, &svfi_dir, &sep_dir, &conv_dir, &clip_dir,
-        &voice_dir, &cap_dir, &ana_dir, &bg_dir, &ac_dir,
-    ] {
-        let _ = std::fs::create_dir_all(d);
-    }
-
     AppSettings {
         video_download_dir: video_dir.to_string_lossy().to_string(),
         audio_download_dir: audio_dir.to_string_lossy().to_string(),
         svfi_dir: svfi_dir.to_string_lossy().to_string(),
+        patcher_dir: patcher_dir.to_string_lossy().to_string(),
         separation_dir: sep_dir.to_string_lossy().to_string(),
         converter_dir: conv_dir.to_string_lossy().to_string(),
         clipper_dir: clip_dir.to_string_lossy().to_string(),
@@ -83,6 +79,7 @@ pub fn default_settings() -> AppSettings {
                 show_log: false,
             },
             svfi: SvfiPreferences::default(),
+            patcher: PatcherPreferences::default(),
             converter: ConverterPreferences {
                 preset: "mp4_h264".into(),
                 resolution: "original".into(),
@@ -127,21 +124,6 @@ pub fn load_settings() -> AppSettings {
             if let Ok(def_val) = serde_json::to_value(&def) {
                 merge_defaults(&mut val, &def_val);
                 if let Ok(parsed) = serde_json::from_value::<AppSettings>(val) {
-                    for d in [
-                        &parsed.video_download_dir,
-                        &parsed.audio_download_dir,
-                        &parsed.svfi_dir,
-                        &parsed.separation_dir,
-                        &parsed.converter_dir,
-                        &parsed.clipper_dir,
-                        &parsed.voice_studio_dir,
-                        &parsed.captions_dir,
-                        &parsed.analyzer_dir,
-                        &parsed.bg_remover_dir,
-                        &parsed.auto_cut_dir,
-                    ] {
-                        let _ = std::fs::create_dir_all(d);
-                    }
                     return parsed;
                 }
             }
@@ -152,21 +134,6 @@ pub fn load_settings() -> AppSettings {
 }
 
 pub fn save_settings(next: AppSettings) -> AppSettings {
-    for d in [
-        &next.video_download_dir,
-        &next.audio_download_dir,
-        &next.svfi_dir,
-        &next.separation_dir,
-        &next.converter_dir,
-        &next.clipper_dir,
-        &next.voice_studio_dir,
-        &next.captions_dir,
-        &next.analyzer_dir,
-        &next.bg_remover_dir,
-        &next.auto_cut_dir,
-    ] {
-        let _ = std::fs::create_dir_all(d);
-    }
     if let Ok(json) = serde_json::to_string_pretty(&next) {
         let _ = std::fs::write(settings_path(), json);
     }
@@ -222,6 +189,6 @@ mod tests {
         assert_eq!(parsed.ui_preferences.active_view, "svfi");
         assert_eq!(parsed.ui_preferences.svfi.factor, 8);
         assert_eq!(parsed.ui_preferences.svfi.model, "rife-v4.26");
-        assert!(parsed.ui_preferences.svfi.detail_enhance);
+        assert!(!parsed.ui_preferences.svfi.detail_enhance);
     }
 }

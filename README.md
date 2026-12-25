@@ -12,15 +12,16 @@ Designed for zero idle resource usage (~27–28 MB RAM at rest), no flashy accen
    - Downloads videos and audio via `yt-dlp` + `ffmpeg` across YouTube, TikTok, Instagram, X, Reddit, Twitch, etc.
    - Maintains separate persistent output folders for Video (`videoDownloadDir`) and Audio (`audioDownloadDir`).
    - Built-in clip trimming, quality presets, container/codec selection (`MP4`, `MOV`, `MKV`, `WEBM`, `WAV`, `FLAC`, `M4A`, `MP3`), watermark removal flags, and persistent UI options.
-2. **SVFI Interpolation** (`src/views/SvfiView.tsx`, `src-tauri/src/svfi.rs`)
-   - Standalone **RIFE v4.26** (`worker_rife.py` CUDA exact-timestep FP16 + `rife-ncnn-vulkan` fallback) frame interpolation (`2x`, `4x`, `8x`, `10x`, `12x`, `16x`) with exact NTSC frame-rate preservation, fast packet PTS trim seeking, `64x40` rawvideo scene-cut protection, Safe 480fps Cap, and anime duplicate-frame smoothness collapsing.
-   - Horizontal 16:9 playable `<video>` preview + **Full Folder** sequential batch interpolation.
-   - Optional **Enhance Details** (`engine/worker_enhance.py` using `2x_OpenProteus_Compact_i2_70K` FP16 CUDA neural restoration before RIFE) and toggleable **Remove Captions & Text** (`engine/worker_text_remove.py` using RapidOCR + Big-LaMa CUDA inpainting before RIFE).
-   - 6 focused output encoders (`H.264`, `HEVC`, `AVI Lossless` UtVideo, `ProRes 422`, `MOV`, `PNG Seq`) with visible Windows Explorer thumbnails and After Effects compatibility.
-3. **Vocal Remover** (`src/views/VocalRemoverView.tsx`, `src-tauri/src/separator.rs`, `engine/worker_separate.py`)
-   - Stem separation (`mel_band_roformer`, `mdx_inst_hq`, `htdemucs_ft`) with a dedicated dual-stem waveform player (`src/components/DualStemPlayer.tsx`) and dedicated output directory (`separationDir`).
-4. **Queue & Settings** (`src/views/QueueView.tsx`, `src/views/SettingsView.tsx`)
-   - Persistent job history, cross-tab routing (Downloader -> SVFI / Vocal Remover), per-tool output directories, and hardware status checks.
+2. **Interpolation** (`src/views/SvfiView.tsx`, `src-tauri/src/svfi.rs`)
+   - Standalone **RIFE** (`rife-v4.26` default, `rife-v4.26-heavy`, `rife-v4.22`, `rife-v4.13`) frame interpolation (`2x`, `4x`, `8x`, `10x`, `12x`) via PyTorch CUDA (`worker_rife.py`) + `rife-ncnn-vulkan` fallback with exact NTSC cadence, fast packet PTS trim seeking, `64x40` rawvideo scene-cut protection, and Safe 480fps Cap.
+   - Advanced playable clip preview (`src/components/VideoPreviewPlayer.tsx` + FFmpeg proxy fallback for `.avi`/`.mkv`/ProRes) + **Full Folder** sequential batch interpolation, outputting with `<clip>-<factor>x-SVFI-<fps>fps.<ext>`.
+   - Interpolates in original untouched quality by default with visually lossless encoding (`constqp 4` NVENC / `crf 6` CPU / UtVideo AVI / ProRes 422), plus optional **Enhance Details** (`2x_OpenProteus_Compact_i2_70K`) and toggleable **Remove Captions & Text** (`worker_text_remove.py`) before RIFE.
+3. **Patcher** (`src/views/PatcherView.tsx`, `src-tauri/src/patcher.rs`, `engine/worker_patcher.py`, `engine/shore_patch_video.py`)
+   - Local TikTok upload bypass engine with two modes: **No Compression 4K 120fps** (lossless stream copy + encoder SEI scrub + AAC side-stereo `ID_PCE` tail patch) and **HDR** (BT.709 SDR → 10-bit HEVC HDR10 BT.2020 PQ via 65³ LUT + Natural/Vivid presets + container patch).
+4. **Vocal Remover** (`src/views/VocalRemoverView.tsx`, `src-tauri/src/separator.rs`, `engine/worker_separate.py`)
+   - Stem separation (`mel_band_roformer` FP16 autocast CUDA, `mdx_inst_hq` DirectML ONNX, `htdemucs_ft`) with live download/chunk progress streaming, dual-stem waveform player, and dedicated output directory (`separationDir`).
+5. **Queue & Settings** (`src/views/QueueView.tsx`, `src/views/SettingsView.tsx`)
+   - Persistent job history, cross-tab routing (Downloader → Interpolation / Patcher / Vocal Remover), lazy on-demand output directories, and hardware status checks.
 
 ---
 

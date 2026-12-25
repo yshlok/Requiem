@@ -16,7 +16,7 @@ This document explains the internal design of **Requiem** so developers and AI a
 
 ## 2. Rust Backend Modules (`src-tauri/src/`)
 
-- `lib.rs`: Registers Tauri commands (`SETTINGS_STATE`, `pick_directory_cmd`, `pick_media_file_cmd`, `list_videos_in_folder_cmd`, `probe_file_cmd`, `start_*` / `cancel_*` job commands). Emits real-time `jobs:event` updates to the frontend.
+- `lib.rs`: Registers Tauri commands (`SETTINGS_STATE`, `pick_directory_cmd`, `pick_media_file_cmd`, `list_videos_in_folder_cmd`, `probe_file_cmd`, `prepare_video_preview_cmd`, `start_*` / `cancel_*` job commands). Emits real-time `jobs:event` updates to the frontend.
 - `binaries.rs`: Resolves tool paths cleanly across workspace `engine/` (or executable-relative `engine/`):
   - `flow_exe`: Prioritizes `engine/rife/rife-ncnn-vulkan.exe` (TNTwise 20250112 binary supporting `rife-v4.26`), falling back to `C:\Users\4real\Desktop\Scripts\Requiem-RIFE-Assets\flow.exe`.
   - `rife_model_dirs`: Collects models from both `engine/rife/model/` and `C:\Users\4real\Desktop\Scripts\Requiem-RIFE-Assets\model/`.
@@ -25,9 +25,10 @@ This document explains the internal design of **Requiem** so developers and AI a
   - `rife_script`: `engine/worker_rife.py`.
 - `models.rs` & `settings.rs`:
   - `AppSettings` & `UiPreferences` persisted to `%APPDATA%\Requiem\settings.json` (plus `merge_defaults` forward-compatibility on load) and `history.json` for queue persistence.
-  - Separate directories: `video_download_dir`, `audio_download_dir`, `svfi_dir`, `separation_dir`.
-  - `SvfiPreferences` defaults: `model = "rife-v4.26"`, `fps_mode = "multiplier"`, `factor = 4`, `encoder = "h264_hw"`, `detail_enhance = true`, `remove_captions = false`, `temporal_tta = true`, `scene_guard = true`.
-- `svfi.rs`: Full standalone SVFI interpolation pipeline behind `SVFI_QUEUE_LOCK` (sequential FIFO background worker queue supporting single clips and full-folder multi-job batching):
+  - Separate directories: `video_download_dir`, `audio_download_dir`, `svfi_dir` (`Downloads/Requiem/Interpolation`), `patcher_dir` (`Downloads/Requiem/Patcher`), `separation_dir`. Output folders are created lazily only when a job exports into them (never on startup).
+  - `SvfiPreferences` defaults: `model = "rife-v4.26"`, `fps_mode = "multiplier"`, `factor = 4`, `encoder = "h264_hw"`, `detail_enhance = false` (untouched original quality by default), `remove_captions = false`, `temporal_tta = true`, `scene_guard = true`.
+- `patcher.rs` & `engine/worker_patcher.py` / `engine/shore_patch_video.py`: Standalone TikTok upload-bypass pipeline implementing `No Compression 4K 120fps` (`--remux-only`, encoder SEI scrub, AAC side-stereo `ID_PCE` tail patch) and `HDR` (BT.709 SDR → 10-bit HEVC HDR10 BT.2020 PQ via 65³ tetrahedral LUT + `Natural`/`Vivid` tone presets + container patch).
+- `svfi.rs`: Full standalone Interpolation pipeline behind `SVFI_QUEUE_LOCK` (`2x`–`12x`, `rife-v4.26`, `rife-v4.26-heavy`, `rife-v4.22`, `rife-v4.13`):
   1. **Probe & FPS Normalization**: `probe_media_file` detects exact NTSC cadence (`N * 1000 / 1001` for `24/30/48/60/90/120/240`) and preserves exact rational output frame rates.
   2. **Frame Extraction (`ffmpeg.exe`)**:
      - Crisp lossless PNG extraction with spline chroma upsampling (`-sws_flags spline+accurate_rnd+full_chroma_int`, `format=pix_fmts=rgb24|rgb48be`, `-c:v png -fps_mode passthrough -compression_level 0`) — never pre-blurs source frames.
@@ -41,8 +42,8 @@ This document explains the internal design of **Requiem** so developers and AI a
      - Fallback path (`rife-v4.13` / offline): recursive clean `2x` `rife-ncnn-vulkan.exe` passes (dropping the 1 duplicate tail clone per pass) with exact source anchor restoration.
   5. **After Effects-Safe CFR Final Encoding (`ffmpeg.exe`)**:
      - Uses `-sws_flags spline+accurate_rnd+full_chroma_int`, `-r <fps_rational> -fps_mode cfr`, full BT.709 color tags (`-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv`), `-af apad -t <exact_video_dur>` audio sync, and `safe_fps_cap = true` default (480fps max for smooth AE Time Remapping).
-     - **`h264_hw`** (`H.264` `.mp4` default): `h264_nvenc` (`-profile:v high -pix_fmt yuv420p -preset p7 -tune hq -rc constqp -qp 16 -qp_cb_offset -2 -qp_cr_offset -2 -bf 0 -g 30 -movflags +faststart`) -> `libx264` `-crf 14` (smooth ~40–65 Mbps `SSIM ~0.996` with instant random-frame Time Remap seeking in AE).
-     - **`hevc_hw`** (`HEVC` `.mp4`): `hevc_nvenc` -> `hevc_amf` -> `hevc_qsv` -> `libx265`.
+     - **`h264_hw`** (`H.264` `.mp4` default): `h264_nvenc` (`-profile:v high -pix_fmt yuv420p -preset p7 -tune hq -rc constqp -qp 4 -bf 0 -g 48 -movflags +faststart`) -> `libx264` `-crf 6` (visually lossless with instant random-frame Time Remap seeking in AE).
+     - **`hevc_hw`** (`HEVC` `.mp4`): `hevc_nvenc` (`-rc constqp -qp 4`) -> `hevc_amf` -> `hevc_qsv` -> `libx265`.
      - **`avi_lossless`** (`AVI Lossless` `.avi`): `utvideo -pix_fmt rgb24` (fallback `ffv1`) + `pcm_s16le`.
      - **`prores_422_hq`** (`ProRes 422` `.mov`): `prores_ks -profile:v 3 -pix_fmt yuv422p10le -colorspace bt709` + `pcm_s16le`.
      - **`mov`** (`MOV` `.mov`): High-profile `h264_nvenc` (`constqp 4` -> `libx264` `-crf 6`) + `pcm_s16le` + `+faststart`.
@@ -72,4 +73,4 @@ Runs only when **Remove Captions & Text** is toggled ON:
 ## 4. UI Layout & Design System (`src/`)
 
 - Strict monochrome palette in `src/styles/global.css` (`#000000` preview wells, `#050505` void, `#0B0B0B` shell/cards, `#FFFFFF` primary CTA). No border strokes around cards — tonal elevation & crisp spacing only.
-- **Tauri Asset Protocol Playback**: `tauri.conf.json` enables `assetProtocol` (`scope: ["**"]`) and CSP allows `media-src 'self' asset: http://asset.localhost data: blob:`, enabling instant `<video controls>` playback via `convertFileSrc(probe.path)` in `SvfiView.tsx`.
+- **Tauri Asset Protocol & Proxy Playback**: `tauri.conf.json` enables `assetProtocol` (`scope: ["**"]`) and CSP allows `media-src 'self' asset: http://asset.localhost data: blob:`, enabling instant playback via `VideoPreviewPlayer.tsx` (`convertFileSrc` for native H.264/WebM, or on-demand `%TEMP%/requiem_previews` H.264 proxy for AVI/MKV/ProRes).

@@ -77,11 +77,11 @@ fn compute_effective_factor_and_fps(
             desired = 480.0;
         }
         let ratio = desired / src_fps;
-        let allowed = [2_u32, 4, 8, 10, 12, 16];
+        let allowed = [2_u32, 4, 8, 10, 12];
         let chosen_factor = allowed
             .into_iter()
             .find(|&f| (f as f64) >= ratio - 0.01)
-            .unwrap_or(16);
+            .unwrap_or(12);
         let (rife_rational, rife_fps) = normalize_ntsc_fps(src_fps, chosen_factor, false);
         let target_filter = if (rife_fps - desired).abs() > 0.05 {
             Some(format!("fps=fps={desired:.3}"))
@@ -91,7 +91,7 @@ fn compute_effective_factor_and_fps(
         let final_fps = if target_filter.is_some() { desired } else { rife_fps };
         (chosen_factor, rife_rational, final_fps, target_filter)
     } else {
-        let f = req.factor.clamp(2, 16);
+        let f = req.factor.clamp(2, 12);
         let effective_f = if req.safe_fps_cap && src_fps * (f as f64) > 480.05 {
             ((480.05 / src_fps).floor() as u32).clamp(2, f)
         } else {
@@ -545,7 +545,7 @@ where
         "queued",
         Some(0.0),
         Some("Queued"),
-        Some("Waiting in SVFI queue...".into()),
+        Some("Waiting in Interpolation queue...".into()),
     ));
 
     let _queue_guard = SVFI_QUEUE_LOCK.lock().await;
@@ -582,7 +582,7 @@ where
                 "cancelled",
                 None,
                 Some("Cancelled"),
-                Some("SVFI job cancelled.".into()),
+                Some("Interpolation job cancelled.".into()),
             ));
         } else {
             emit(JobEvent {
@@ -628,7 +628,7 @@ where
 
     let pt_supported_model = matches!(
         req.model.as_str(),
-        "rife-v4.26" | "rife-v4.22" | "rife-v4.18" | "rife-v4.6"
+        "rife-v4.26" | "rife-v4.26-heavy" | "rife-v4.22" | "rife-v4.18" | "rife-v4.6"
     );
     let can_try_cuda_rife =
         pt_supported_model && bins.python.is_some() && bins.rife_script.exists();
@@ -1362,11 +1362,15 @@ where
     }
     let vf_mp4 = vf_parts.join(",");
     let vf_avi = if use_enhance && !neural_enhanced {
+        "cas=strength=0.18,pad=ceil(iw/2)*2:ceil(ih/2)*2".to_string()
+    } else if use_enhance {
         "cas=strength=0.14,pad=ceil(iw/2)*2:ceil(ih/2)*2".to_string()
     } else {
         "pad=ceil(iw/2)*2:ceil(ih/2)*2".to_string()
     };
     let vf_prores = if use_enhance && !neural_enhanced {
+        "cas=strength=0.18,pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int".to_string()
+    } else if use_enhance {
         "cas=strength=0.14,pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int".to_string()
     } else {
         "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int".to_string()
@@ -1383,23 +1387,22 @@ where
                 list.push(("hevc_nvenc", vec![
                     "-c:v".into(), "hevc_nvenc".into(), "-profile:v".into(), prof_hevc.into(),
                     "-pix_fmt".into(), pix_hevc_nv.into(), "-preset".into(), "p7".into(),
-                    "-tune".into(), "hq".into(), "-rc".into(), "constqp".into(), "-qp".into(), "16".into(),
-                    "-qp_cb_offset".into(), "-2".into(), "-qp_cr_offset".into(), "-2".into(),
+                    "-tune".into(), "hq".into(), "-rc".into(), "constqp".into(), "-qp".into(), "4".into(),
                     "-tag:v".into(), "hvc1".into(),
                 ]));
                 list.push(("hevc_amf", vec![
                     "-c:v".into(), "hevc_amf".into(), "-quality".into(), "quality".into(),
-                    "-rc".into(), "cqp".into(), "-qp_i".into(), "16".into(), "-qp_p".into(), "16".into(),
+                    "-rc".into(), "cqp".into(), "-qp_i".into(), "4".into(), "-qp_p".into(), "4".into(),
                     "-pix_fmt".into(), "yuv420p".into(), "-tag:v".into(), "hvc1".into(),
                 ]));
                 list.push(("hevc_qsv", vec![
-                    "-c:v".into(), "hevc_qsv".into(), "-global_quality".into(), "16".into(),
+                    "-c:v".into(), "hevc_qsv".into(), "-global_quality".into(), "6".into(),
                     "-pix_fmt".into(), "nv12".into(), "-tag:v".into(), "hvc1".into(),
                 ]));
                 list.push(("libx265", vec![
                     "-c:v".into(), "libx265".into(), "-profile:v".into(), prof_hevc.into(),
                     "-pix_fmt".into(), pix_x265.into(), "-preset".into(), "fast".into(),
-                    "-crf".into(), "14".into(), "-tag:v".into(), "hvc1".into(),
+                    "-crf".into(), "6".into(), "-tag:v".into(), "hvc1".into(),
                 ]));
             }
             "avi_lossless" => {
@@ -1427,13 +1430,12 @@ where
                     "-c:v".into(), "h264_nvenc".into(), "-profile:v".into(), "high".into(),
                     "-pix_fmt".into(), "yuv420p".into(),
                     "-preset".into(), "p7".into(), "-tune".into(), "hq".into(),
-                    "-rc".into(), "constqp".into(), "-qp".into(), "16".into(),
-                    "-qp_cb_offset".into(), "-2".into(), "-qp_cr_offset".into(), "-2".into(),
+                    "-rc".into(), "constqp".into(), "-qp".into(), "4".into(),
                 ]));
                 list.push(("libx264", vec![
                     "-c:v".into(), "libx264".into(), "-profile:v".into(), "high".into(),
                     "-preset".into(), "slow".into(),
-                    "-crf".into(), "14".into(), "-pix_fmt".into(), "yuv420p".into(),
+                    "-crf".into(), "6".into(), "-pix_fmt".into(), "yuv420p".into(),
                 ]));
             }
             "png_seq" => {
@@ -1444,19 +1446,17 @@ where
                 ]));
             }
             _ => {
-                // Default h264_hw: High Profile + yuv420p + CQP 16 + g=30 + bf=0 + faststart
-                // Crisp 40-65 Mbps (SSIM ~0.996) with instant random-frame Time Remap scrubbing in AE!
+                // Default h264_hw: Visually lossless constqp 4 + g=48 + bf=0 + faststart
                 list.push(("h264_nvenc", vec![
                     "-c:v".into(), "h264_nvenc".into(), "-profile:v".into(), "high".into(),
                     "-pix_fmt".into(), "yuv420p".into(),
                     "-preset".into(), "p7".into(), "-tune".into(), "hq".into(),
-                    "-rc".into(), "constqp".into(), "-qp".into(), "16".into(),
-                    "-qp_cb_offset".into(), "-2".into(), "-qp_cr_offset".into(), "-2".into(),
+                    "-rc".into(), "constqp".into(), "-qp".into(), "4".into(),
                 ]));
                 list.push(("libx264", vec![
                     "-c:v".into(), "libx264".into(), "-profile:v".into(), "high".into(),
                     "-preset".into(), "slow".into(),
-                    "-crf".into(), "14".into(), "-pix_fmt".into(), "yuv420p".into(),
+                    "-crf".into(), "6".into(), "-pix_fmt".into(), "yuv420p".into(),
                 ]));
             }
         }
@@ -1517,7 +1517,7 @@ where
                 "-bf".into(),
                 "0".into(),
                 "-g".into(),
-                "30".into(),
+                "48".into(),
                 "-colorspace".into(),
                 "bt709".into(),
                 "-color_primaries".into(),

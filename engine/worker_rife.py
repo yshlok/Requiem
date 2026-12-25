@@ -23,6 +23,7 @@ from worker_enhance import (
 HF_RIFE_BASE = "https://huggingface.co/anon0077/RIFE-Models/resolve/main"
 MODEL_ZIPS = {
     "rife-v4.26": "RIFE_v4.26.zip",
+    "rife-v4.26-heavy": "RIFE_v4.26.heavy.zip",
     "rife-v4.25": "RIFE_v4.25.zip",
     "rife-v4.22": "RIFE_v4.22.zip",
     "rife-v4.22_lite": "RIFE_v4.22.lite.zip",
@@ -91,12 +92,12 @@ def conv(
 
 
 class Head(nn.Module):
-    def __init__(self) -> None:
+    def __init__(self, out_ch: int = 4) -> None:
         super().__init__()
         self.cnn0 = nn.Conv2d(3, 16, 3, 2, 1)
         self.cnn1 = nn.Conv2d(16, 16, 3, 1, 1)
         self.cnn2 = nn.Conv2d(16, 16, 3, 1, 1)
-        self.cnn3 = nn.ConvTranspose2d(16, 4, 4, 2, 1)
+        self.cnn3 = nn.ConvTranspose2d(16, out_ch, 4, 2, 1)
         self.relu = nn.LeakyReLU(0.2, True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -147,14 +148,14 @@ class IFBlock(nn.Module):
 
 
 class IFNet(nn.Module):
-    def __init__(self) -> None:
+    def __init__(self, head_ch: int = 4) -> None:
         super().__init__()
-        self.block0 = IFBlock(7 + 8, c=192)
-        self.block1 = IFBlock(8 + 4 + 8 + 8, c=128)
-        self.block2 = IFBlock(8 + 4 + 8 + 8, c=96)
-        self.block3 = IFBlock(8 + 4 + 8 + 8, c=64)
-        self.block4 = IFBlock(8 + 4 + 8 + 8, c=32)
-        self.encode = Head()
+        self.block0 = IFBlock(7 + 2 * head_ch, c=192)
+        self.block1 = IFBlock(8 + 4 + 2 * head_ch + 8, c=128)
+        self.block2 = IFBlock(8 + 4 + 2 * head_ch + 8, c=96)
+        self.block3 = IFBlock(8 + 4 + 2 * head_ch + 8, c=64)
+        self.block4 = IFBlock(8 + 4 + 2 * head_ch + 8, c=32)
+        self.encode = Head(out_ch=head_ch)
 
     def infer_pair_batch(
         self,
@@ -243,9 +244,11 @@ def resolve_or_download_rife(model_name: str) -> Optional[Path]:
 
 
 def load_rife_model(pkl_path: Path, device: torch.device, use_fp16: bool) -> IFNet:
-    net = IFNet()
     sd = torch.load(str(pkl_path), map_location="cpu")
     clean = {k.replace("module.", ""): v for k, v in sd.items()}
+    in_b0 = int(clean["block0.conv0.0.0.weight"].shape[1]) if "block0.conv0.0.0.weight" in clean else 15
+    head_ch = max(4, (in_b0 - 7) // 2)
+    net = IFNet(head_ch=head_ch)
     net.load_state_dict(clean, strict=False)
     net.eval().to(device)
     if use_fp16:
@@ -410,7 +413,8 @@ def main() -> int:
                         if device.type == "cuda":
                             t_w = t_w.to(memory_format=torch.channels_last)
                         t_enh = infer_2x_then_1x(proteus, t_w).float()
-                        t_clean = torch.lerp(t_raw, t_enh, 0.92)
+                        # Gentle 0.42 restoration preserves fine anime/CG textures without plastic smoothing
+                        t_clean = torch.lerp(t_raw, t_enh, 0.42)
                         if not is_16 and raw_fh is not None:
                             arr_out = (t_clean.clamp(0.0, 1.0) * 255.0 + 0.5).to(torch.uint8).squeeze(0).permute(1, 2, 0).contiguous().cpu().numpy()
                         else:

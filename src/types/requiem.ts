@@ -1,6 +1,7 @@
 export type AppView =
   | 'downloader'
   | 'svfi'
+  | 'patcher'
   | 'vocal-remover'
   | 'queue'
   | 'settings';
@@ -49,13 +50,14 @@ export type AutoCutExport = 'mp4' | 'wav' | 'premiere' | 'resolve' | 'fcpx';
 
 export type SvfiModelId =
   | 'rife-v4.26'
+  | 'rife-v4.26-heavy'
   | 'rife-v4.22'
   | 'rife-v4.18'
   | 'rife-v4.22_lite'
   | 'rife-v4.13'
   | 'rife-v4.6';
 
-export type SvfiFactor = 2 | 4 | 8 | 10 | 12 | 16;
+export type SvfiFactor = 2 | 4 | 8 | 10 | 12;
 
 export type SvfiFpsMode = 'multiplier' | 'target_fps';
 export type SvfiSceneSensitivity = 'balanced' | 'strict' | 'relaxed';
@@ -94,7 +96,16 @@ export interface SvfiPreferences {
   showLog: boolean;
 }
 
-export type QueueFilter = 'all' | 'active' | 'completed' | 'download' | 'svfi' | 'separation';
+export type PatcherMode = 'no_compression' | 'hdr';
+export type PatcherHdrStrength = 'natural' | 'vivid';
+
+export interface PatcherPreferences {
+  mode: PatcherMode;
+  hdrStrength: PatcherHdrStrength;
+  showLog: boolean;
+}
+
+export type QueueFilter = 'all' | 'active' | 'completed' | 'download' | 'svfi' | 'patcher' | 'separation';
 
 export interface DownloaderPreferences {
   quality: QualityPreset;
@@ -179,6 +190,7 @@ export interface UiPreferences {
   activeView: AppView;
   downloader: DownloaderPreferences;
   svfi: SvfiPreferences;
+  patcher: PatcherPreferences;
   vocalRemover: VocalRemoverPreferences;
   converter: ConverterPreferences;
   clipper: ClipperPreferences;
@@ -194,6 +206,7 @@ export interface AppSettings {
   videoDownloadDir: string;
   audioDownloadDir: string;
   svfiDir: string;
+  patcherDir: string;
   separationDir: string;
   converterDir: string;
   clipperDir: string;
@@ -388,9 +401,18 @@ export interface SvfiRequest {
   outputDir?: string;
 }
 
+export interface PatcherRequest {
+  id: string;
+  inputPath: string;
+  mode: PatcherMode;
+  hdrStrength: PatcherHdrStrength;
+  outputDir?: string;
+}
+
 export type JobKind =
   | 'download'
   | 'svfi'
+  | 'patcher'
   | 'separation'
   | 'convert'
   | 'clip'

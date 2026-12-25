@@ -489,6 +489,115 @@ pub async fn probe_media_file(file_path: String) -> Result<MediaProbeResult, Str
     })
 }
 
+/// Generates or returns a cached fast-seek WebView2-compatible H.264 MP4 preview proxy
+/// in `%TEMP%/requiem_previews` so AVI / MKV / ProRes / 10-bit clips preview smoothly.
+pub async fn prepare_video_preview(file_path: String) -> Result<String, String> {
+    let bins = resolve_binaries().await;
+    let ffmpeg = bins
+        .ffmpeg
+        .ok_or_else(|| "FFmpeg binary not found for preview generation.".to_string())?;
+    let src = Path::new(&file_path);
+    let meta = std::fs::metadata(src).map_err(|e| e.to_string())?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in file_path.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^= mtime ^ meta.len();
+
+    let preview_dir = std::env::temp_dir().join("requiem_previews");
+    let _ = std::fs::create_dir_all(&preview_dir);
+    let proxy_path = preview_dir.join(format!("preview_{hash:016x}.mp4"));
+
+    if proxy_path.exists() && std::fs::metadata(&proxy_path).map(|m| m.len() > 1024).unwrap_or(false) {
+        return Ok(proxy_path.to_string_lossy().to_string());
+    }
+
+    // Prune older preview proxies so %TEMP% stays bounded (< 8 cached proxies)
+    if let Ok(entries) = std::fs::read_dir(&preview_dir) {
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.is_file() {
+                    let mod_t = e.metadata().ok()?.modified().ok()?;
+                    Some((mod_t, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if files.len() >= 8 {
+            files.sort_by_key(|(t, _)| *t);
+            for (_, old_p) in files.iter().take(files.len() - 6) {
+                let _ = std::fs::remove_file(old_p);
+            }
+        }
+    }
+
+    let tmp_out = preview_dir.join(format!("preview_{hash:016x}.tmp.mp4"));
+    let _ = std::fs::remove_file(&tmp_out);
+    let vf = "scale=w='min(iw,1280)':h=-2:force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p";
+
+    let attempts: Vec<Vec<&str>> = vec![
+        vec!["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "constqp", "-qp", "22"],
+        vec!["-c:v", "libx264", "-preset", "ultrafast", "-crf", "22"],
+    ];
+
+    for codec_args in attempts {
+        let mut args = vec![
+            "-y",
+            "-i",
+            &file_path,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-vf",
+            vf,
+            "-bf",
+            "0",
+            "-g",
+            "12",
+            "-pix_fmt",
+            "yuv420p",
+        ];
+        args.extend(codec_args);
+        args.extend([
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            tmp_out.to_str().unwrap_or(""),
+        ]);
+
+        let out = Command::new(&ffmpeg)
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .await;
+
+        if matches!(out, Ok(o) if o.status.success())
+            && tmp_out.exists()
+            && std::fs::rename(&tmp_out, &proxy_path).is_ok()
+        {
+            return Ok(proxy_path.to_string_lossy().to_string());
+        }
+        let _ = std::fs::remove_file(&tmp_out);
+    }
+
+    Err("Could not generate video preview proxy.".into())
+}
+
 /// Terminates a spawned process and all of its child processes on Windows.
 pub async fn kill_process_tree(pid: u32) {
     let _ = Command::new("taskkill")

@@ -4,6 +4,7 @@ import {
   Download,
   Layers,
   Settings,
+  ShieldCheck,
   Sparkles,
 } from 'lucide-react';
 import type { AppView, EngineStatus, GpuMode } from '../types/requiem';
@@ -25,7 +26,8 @@ export const NavRail: React.FC<NavRailProps> = ({
 }) => {
   const navItems: Array<{ id: AppView; label: string; icon: React.ReactNode; badge?: number }> = [
     { id: 'downloader', label: 'Downloader', icon: <Download size={17} strokeWidth={1.8} /> },
-    { id: 'svfi', label: 'SVFI', icon: <Sparkles size={17} strokeWidth={1.8} /> },
+    { id: 'svfi', label: 'Interpolation', icon: <Sparkles size={17} strokeWidth={1.8} /> },
+    { id: 'patcher', label: 'Patcher', icon: <ShieldCheck size={17} strokeWidth={1.8} /> },
     { id: 'vocal-remover', label: 'Vocal Remover', icon: <AudioLines size={17} strokeWidth={1.8} /> },
     {
       id: 'queue',

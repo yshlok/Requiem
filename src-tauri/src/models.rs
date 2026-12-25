@@ -4,9 +4,7 @@ use std::path::PathBuf;
 
 fn default_dir_for(leaf: &str) -> String {
     let downloads = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
-    let dir = downloads.join("Requiem").join(leaf);
-    let _ = std::fs::create_dir_all(&dir);
-    dir.to_string_lossy().to_string()
+    downloads.join("Requiem").join(leaf).to_string_lossy().to_string()
 }
 
 fn default_voice_studio_dir() -> String {
@@ -30,7 +28,11 @@ fn default_auto_cut_dir() -> String {
 }
 
 fn default_svfi_dir() -> String {
-    default_dir_for("SVFI")
+    default_dir_for("Interpolation")
+}
+
+fn default_patcher_dir() -> String {
+    default_dir_for("Patcher")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,10 +244,28 @@ impl Default for SvfiPreferences {
             spatial_tta: false,
             deblock: false,
             cas_sharpen: false,
-            detail_enhance: true,
+            detail_enhance: false,
             remove_captions: false,
             keep_audio: true,
             safe_fps_cap: true,
+            show_log: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PatcherPreferences {
+    pub mode: String,
+    pub hdr_strength: String,
+    pub show_log: bool,
+}
+
+impl Default for PatcherPreferences {
+    fn default() -> Self {
+        Self {
+            mode: "no_compression".into(),
+            hdr_strength: "natural".into(),
             show_log: false,
         }
     }
@@ -259,6 +279,8 @@ pub struct UiPreferences {
     pub vocal_remover: VocalRemoverPreferences,
     #[serde(default)]
     pub svfi: SvfiPreferences,
+    #[serde(default)]
+    pub patcher: PatcherPreferences,
     pub converter: ConverterPreferences,
     pub clipper: ClipperPreferences,
     #[serde(default)]
@@ -281,6 +303,8 @@ pub struct AppSettings {
     pub audio_download_dir: String,
     #[serde(default = "default_svfi_dir")]
     pub svfi_dir: String,
+    #[serde(default = "default_patcher_dir")]
+    pub patcher_dir: String,
     pub separation_dir: String,
     pub converter_dir: String,
     pub clipper_dir: String,
@@ -419,6 +443,19 @@ fn default_target_fps() -> f64 { 240.0 }
 fn default_scene_sens() -> String { "balanced".into() }
 fn default_flow_scale() -> String { "auto".into() }
 fn default_true() -> bool { true }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatcherRequest {
+    pub id: String,
+    pub input_path: String,
+    pub mode: String,
+    #[serde(default = "default_hdr_strength")]
+    pub hdr_strength: String,
+    pub output_dir: Option<String>,
+}
+
+fn default_hdr_strength() -> String { "natural".into() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

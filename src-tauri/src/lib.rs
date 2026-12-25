@@ -2,6 +2,7 @@ mod binaries;
 mod downloader;
 mod media_tools;
 mod models;
+mod patcher;
 mod separator;
 mod settings;
 mod studio_tools;
@@ -10,7 +11,7 @@ mod svfi;
 use models::{
     AnalyzerRequest, AppSettings, AutoCutRequest, BgRemoverRequest, CaptionsRequest, ClipRequest,
     ConvertRequest, DownloadRequest, EngineStatus, JobEvent, MediaInspectResult, MediaProbeResult,
-    QueueJob, SeparationRequest, SvfiRequest, VoiceProfile, VoiceStudioRequest,
+    PatcherRequest, QueueJob, SeparationRequest, SvfiRequest, VoiceProfile, VoiceStudioRequest,
 };
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
@@ -148,6 +149,11 @@ async fn inspect_url_cmd(url: String, cookie_browser: String) -> Result<MediaIns
 #[tauri::command]
 async fn probe_file_cmd(file_path: String) -> Result<MediaProbeResult, String> {
     binaries::probe_media_file(file_path).await
+}
+
+#[tauri::command]
+async fn prepare_video_preview_cmd(file_path: String) -> Result<String, String> {
+    binaries::prepare_video_preview(file_path).await
 }
 
 #[tauri::command]
@@ -450,6 +456,23 @@ async fn cancel_svfi_cmd(id: String) -> bool {
 }
 
 #[tauri::command]
+fn start_patcher_cmd(app: AppHandle, req: PatcherRequest) {
+    let cfg = settings_snapshot();
+    tauri::async_runtime::spawn(async move {
+        let app_clone = app.clone();
+        patcher::run_patcher_job(req, cfg, move |ev| {
+            emit_job(&app_clone, ev);
+        })
+        .await;
+    });
+}
+
+#[tauri::command]
+async fn cancel_patcher_cmd(id: String) -> bool {
+    patcher::cancel_patcher_job(&id).await
+}
+
+#[tauri::command]
 fn list_voice_profiles_cmd() -> Vec<VoiceProfile> {
     studio_tools::list_voice_profiles()
 }
@@ -496,6 +519,7 @@ pub fn run() {
             update_ytdlp_cmd,
             inspect_url_cmd,
             probe_file_cmd,
+            prepare_video_preview_cmd,
             read_media_bytes_cmd,
             read_text_file_cmd,
             write_text_file_cmd,
@@ -520,6 +544,8 @@ pub fn run() {
             cancel_studio_cmd,
             start_svfi_cmd,
             cancel_svfi_cmd,
+            start_patcher_cmd,
+            cancel_patcher_cmd,
             list_voice_profiles_cmd,
             delete_voice_profile_cmd,
             list_videos_in_folder_cmd

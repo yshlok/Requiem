@@ -15,6 +15,7 @@ import type {
   JobEvent,
   MediaInspectResult,
   MediaProbeResult,
+  PatcherRequest,
   QueueJob,
   SeparationRequest,
   SvfiRequest,
@@ -81,6 +82,8 @@ export const requiemApi = {
     inspectUrl: (url: string, cookieBrowser: CookieBrowser) =>
       invoke<MediaInspectResult>('inspect_url_cmd', { url, cookieBrowser }),
     probeFile: (filePath: string) => invoke<MediaProbeResult>('probe_file_cmd', { filePath }),
+    prepareVideoPreview: (filePath: string) =>
+      invoke<string>('prepare_video_preview_cmd', { filePath }),
     readBytes: async (filePath: string) => {
       const arr = await invoke<number[]>('read_media_bytes_cmd', { filePath });
       return new Uint8Array(arr);
@@ -122,6 +125,8 @@ export const requiemApi = {
     cancelStudio: (id: string) => invoke<boolean>('cancel_studio_cmd', { id }),
     startSvfi: (req: SvfiRequest) => invoke<void>('start_svfi_cmd', { req }),
     cancelSvfi: (id: string) => invoke<boolean>('cancel_svfi_cmd', { id }),
+    startPatcher: (req: PatcherRequest) => invoke<void>('start_patcher_cmd', { req }),
+    cancelPatcher: (id: string) => invoke<boolean>('cancel_patcher_cmd', { id }),
     onEvent: (cb: (ev: JobEvent) => void) => {
       let unlisten: (() => void) | undefined;
       void listen<JobEvent>('jobs:event', (ev) => cb(ev.payload)).then((fn) => {
