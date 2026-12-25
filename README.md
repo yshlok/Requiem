@@ -22,7 +22,10 @@ Designed for zero idle resource usage (~27–28 MB RAM at rest), no flashy accen
    - HandBrake-matched social media mastering (`XW - TT` 1080p RF 12 / `XW - IG` 4K RF 19) with aspect-ratio-preserving scaling across portrait/landscape/square (`2160x3840`, `3840x2160`, `1440x1440`), Constant Quality (RF) or Target Bitrate (Mbps) control, source FPS preservation, `keyint=30:min-keyint=15:ref=1:bframes=2:b-pyramid=none` x264 tuning, and 320k/48kHz AAC audio.
 5. **Vocal Remover** (`src/views/VocalRemoverView.tsx`, `src-tauri/src/separator.rs`, `engine/worker_separate.py`)
    - Stem separation (`mel_band_roformer` FP16 autocast CUDA, `mdx_inst_hq` DirectML ONNX, `htdemucs_ft`) with live download/chunk progress streaming, dual-stem waveform player, and dedicated output directory (`separationDir`).
-6. **Queue & Settings** (`src/views/QueueView.tsx`, `src/views/SettingsView.tsx`)
+6. **Analyzer** (`src/views/AnalyzerView.tsx`, `src-tauri/src/analyzer.rs`, `engine/worker_analyzer.py`)
+   - Social post telemetry & tracking across TikTok, YouTube, Instagram, X, and Reddit: displays live engagement statistics (views, likes, comments, favorites, shares, downloads, engagement rate), shadowban/restriction diagnostics (`is_nff_or_nr` & feed flags), post ID, Shore MP4 atom signature tags, region, HDR/BT.709 color signal, stream breakdown (`hdplay`, `play_addr`, `bitrateInfo`, `yt-dlp` formats), and highest-quality MP4 download.
+   - Caches a locally playable MP4 preview + JSON state under `%APPDATA%\Requiem\` so the tracked post opens immediately across restarts until replaced or removed, while live telemetry refreshes cleanly only while viewing the Analyzer tab.
+7. **Queue & Settings** (`src/views/QueueView.tsx`, `src/views/SettingsView.tsx`)
    - Persistent job history, cross-tab routing (Downloader → Interpolation / Patcher / Encoder / Vocal Remover), lazy on-demand output directories, and hardware status checks.
 
 ---

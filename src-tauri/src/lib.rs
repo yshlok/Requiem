@@ -1,3 +1,4 @@
+mod analyzer;
 mod binaries;
 mod downloader;
 mod encoder;
@@ -492,6 +493,45 @@ async fn cancel_encoder_cmd(id: String) -> bool {
 }
 
 #[tauri::command]
+fn get_analyzer_cache_cmd() -> Option<analyzer::AnalyzerCacheState> {
+    analyzer::load_analyzer_cache()
+}
+
+#[tauri::command]
+async fn analyze_media_url_cmd(url: String) -> Result<analyzer::AnalyzerCacheState, String> {
+    analyzer::analyze_url_and_cache(url).await
+}
+
+#[tauri::command]
+async fn refresh_analyzer_stats_cmd() -> Result<analyzer::AnalyzerCacheState, String> {
+    analyzer::refresh_cached_stats().await
+}
+
+#[tauri::command]
+fn clear_analyzer_cache_cmd() -> Result<(), String> {
+    analyzer::clear_analyzer_cache()
+}
+
+#[tauri::command]
+fn start_analyzer_download_cmd(
+    app: AppHandle,
+    id: String,
+    url: String,
+    direct_url: Option<String>,
+    title: Option<String>,
+    thumbnail: Option<String>,
+) {
+    let cfg = settings_snapshot();
+    tauri::async_runtime::spawn(async move {
+        let app_clone = app.clone();
+        analyzer::download_best_analyzed(id, url, direct_url, title, thumbnail, cfg, move |ev| {
+            emit_job(&app_clone, ev);
+        })
+        .await;
+    });
+}
+
+#[tauri::command]
 fn list_voice_profiles_cmd() -> Vec<VoiceProfile> {
     studio_tools::list_voice_profiles()
 }
@@ -567,6 +607,11 @@ pub fn run() {
             cancel_patcher_cmd,
             start_encoder_cmd,
             cancel_encoder_cmd,
+            get_analyzer_cache_cmd,
+            analyze_media_url_cmd,
+            refresh_analyzer_stats_cmd,
+            clear_analyzer_cache_cmd,
+            start_analyzer_download_cmd,
             list_voice_profiles_cmd,
             delete_voice_profile_cmd,
             list_videos_in_folder_cmd

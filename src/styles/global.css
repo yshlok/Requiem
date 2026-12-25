@@ -790,6 +790,13 @@ input[type='range'].rq-slider:focus-visible,
   align-items: start;
 }
 
+.rq-analyzer-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.95fr) minmax(360px, 1.05fr);
+  gap: 16px;
+  align-items: start;
+}
+
 /* Dual-Thumb Trim Timeline */
 .rq-trim-box {
   margin-top: 12px;
@@ -1310,7 +1317,8 @@ input[type='range'].rq-slider::-webkit-slider-thumb:hover {
 
   .rq-downloader-grid,
   .rq-vocal-grid,
-  .rq-svfi-grid {
+  .rq-svfi-grid,
+  .rq-analyzer-grid {
     grid-template-columns: 1fr;
   }
 
@@ -1322,5 +1330,11 @@ input[type='range'].rq-slider::-webkit-slider-thumb:hover {
 @media (max-width: 720px) {
   .rq-stem-row {
     grid-template-columns: 1fr;
+  }
+}
+
+@keyframes rq-spin {
+  to {
+    transform: rotate(360deg);
   }
 }

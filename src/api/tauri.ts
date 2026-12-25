@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type {
+  AnalyzerCacheState,
   AnalyzerRequest,
   AppSettings,
   AutoCutRequest,
@@ -107,6 +108,19 @@ export const requiemApi = {
   voices: {
     list: () => invoke<VoiceProfile[]>('list_voice_profiles_cmd'),
     delete: (id: string) => invoke<boolean>('delete_voice_profile_cmd', { id }),
+  },
+  analyzer: {
+    getCache: () => invoke<AnalyzerCacheState | null>('get_analyzer_cache_cmd'),
+    analyzeUrl: (url: string) => invoke<AnalyzerCacheState>('analyze_media_url_cmd', { url }),
+    refreshStats: () => invoke<AnalyzerCacheState>('refresh_analyzer_stats_cmd'),
+    clearCache: () => invoke<void>('clear_analyzer_cache_cmd'),
+    downloadBest: (params: {
+      id: string;
+      url: string;
+      directUrl?: string | null;
+      title?: string | null;
+      thumbnail?: string | null;
+    }) => invoke<void>('start_analyzer_download_cmd', params),
   },
   jobs: {
     startDownload: (req: DownloadRequest) => invoke<void>('start_download_cmd', { req }),

@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Activity,
   AudioLines,
   Download,
   Gauge,
@@ -31,6 +32,7 @@ export const NavRail: React.FC<NavRailProps> = ({
     { id: 'patcher', label: 'Patcher', icon: <ShieldCheck size={17} strokeWidth={1.8} /> },
     { id: 'encoder', label: 'Encoder', icon: <Gauge size={17} strokeWidth={1.8} /> },
     { id: 'vocal-remover', label: 'Vocal Remover', icon: <AudioLines size={17} strokeWidth={1.8} /> },
+    { id: 'analyzer', label: 'Analyzer', icon: <Activity size={17} strokeWidth={1.8} /> },
     {
       id: 'queue',
       label: 'Queue',

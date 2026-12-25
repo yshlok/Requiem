@@ -8,9 +8,9 @@ Read this file before modifying **Requiem**. It captures the user's explicit pro
 - **Name:** Requiem (`com.requiem.studio`), personal professional media desktop tool for TikTok / Instagram / anime video editing.
 - **Visual Style:** Minimalist **achromatic monochrome** (`#000000` to `#FFFFFF` — shades of black, off-white, pure white CTAs). **Do NOT add colorful neon/accent themes or decorative borders.** Rely on tonal surface separation, clean typography, and smooth spring hover/press motion.
 - **Zero-Clutter Principle:** Keep UI controls minimal and focused on peak editing quality. Only expose options the user actively needs; bake technical tuning (e.g., RIFE `rife-v4.26`, Temporal TTA `-z`, Scene-Cut Guard, NVENC `constqp 4`) cleanly under the hood as smart defaults.
-- **Active Sidebar Tabs Only:** `Downloader`, `Interpolation` (directly below `Downloader`), `Patcher`, `Encoder` (directly below `Patcher`), `Vocal Remover`, `Queue`, `Settings`.
-  - Unused experimental views (`AnalyzerView`, `AutoCutView`, `BgRemoverView`, `CaptionsView`, `ClipperView`, `ConverterView`, `VoiceStudioView`) are intentionally disconnected from the UI unless the user explicitly asks to re-enable one.
-- **Resource Optimization:** **Zero idle background usage.** Never add background polling intervals, resident Python daemons, or idle timers. Workers (`yt-dlp`, `ffmpeg`, `rife-ncnn-vulkan`, Python CUDA scripts) must spawn per-job and exit completely when finished or cancelled.
+- **Active Sidebar Tabs Only:** `Downloader`, `Interpolation` (directly below `Downloader`), `Patcher`, `Encoder` (directly below `Patcher`), `Vocal Remover`, `Analyzer` (directly above `Queue`), `Queue`, `Settings`.
+  - Unused experimental views (`AutoCutView`, `BgRemoverView`, `CaptionsView`, `ClipperView`, `ConverterView`, `VoiceStudioView`) are intentionally disconnected from the UI unless the user explicitly asks to re-enable one.
+- **Resource Optimization:** **Zero idle background usage.** Never add idle background polling intervals or resident Python daemons when minimized or on other tabs. Workers (`yt-dlp`, `ffmpeg`, `rife-ncnn-vulkan`, Python scripts) spawn per-job and exit completely when finished or cancelled. (`AnalyzerView` refreshes telemetry only while actively mounted/visible, and clears its interval immediately on unmount.)
 
 ---
 

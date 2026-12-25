@@ -4,6 +4,7 @@ export type AppView =
   | 'patcher'
   | 'encoder'
   | 'vocal-remover'
+  | 'analyzer'
   | 'queue'
   | 'settings';
 
@@ -507,4 +508,67 @@ export interface EngineStatus {
   rifeReady: boolean;
   rifeModels: string[];
   cachedModels: Record<string, boolean>;
+}
+
+export interface AnalyzerStreamItem {
+  label: string;
+  width: number;
+  height: number;
+  fps: number;
+  bitrateBps: number;
+  codec: string;
+  bytes: number;
+  url: string;
+}
+
+export interface AnalyzerReport {
+  platform: string;
+  url: string;
+  id: string;
+  title: string;
+  authorHandle: string;
+  authorName: string;
+  authorAvatar: string;
+  authorFollowers: number | null;
+  region: string;
+  createdTime: number | null;
+  duration: number;
+  sourceLabel: string;
+  shoreTags: string[];
+  statistics: {
+    views: number | null;
+    likes: number | null;
+    comments: number | null;
+    favorites: number | null;
+    shares: number | null;
+    downloads: number | null;
+  };
+  shadowban: {
+    status: 'clear' | 'flagged';
+    label: string;
+    detail: string;
+  };
+  quality: {
+    width: number | null;
+    height: number | null;
+    fps: number;
+    codec: string;
+    bitrateBps: number;
+    bytes: number;
+    hdrSignal: string;
+    vqScore: number | null;
+  };
+  musicTitle: string;
+  thumbnail: string;
+  bestDownloadUrl: string;
+  streams: AnalyzerStreamItem[];
+  cachedVideoPath: string;
+  fetchedAt: number;
+}
+
+export interface AnalyzerCacheState {
+  url: string;
+  cachedVideoPath: string;
+  report: AnalyzerReport;
+  lastUpdated: number;
 }

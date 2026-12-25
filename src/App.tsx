@@ -69,6 +69,7 @@ function replaceSubtitleExtractor(subtitle: string, extractor: string): string {
   if (parts.length <= 1) return extractor;
   return [extractor, ...parts.slice(1)].join(' · ');
 }
+import { AnalyzerView } from './views/AnalyzerView';
 import { DownloaderView } from './views/DownloaderView';
 import { EncoderView } from './views/EncoderView';
 import { PatcherView } from './views/PatcherView';
@@ -90,6 +91,7 @@ const VALID_VIEWS: ReadonlyArray<AppView> = [
   'patcher',
   'encoder',
   'vocal-remover',
+  'analyzer',
   'queue',
   'settings',
 ];
@@ -559,6 +561,48 @@ export const App: React.FC = () => {
                 latestCompleted={sepJobs.latest}
                 onStartSeparation={handleStartSeparation}
                 onCancelSeparation={(id) => void requiemApi.jobs.cancelSeparation(id)}
+                onNotify={(msg) => pushToast(msg)}
+              />
+            )}
+
+            {view === 'analyzer' && (
+              <AnalyzerView
+                settings={settings}
+                onUpdateSettings={updateSettings}
+                activeDownloadJob={dlJobs.active}
+                onStartAnalyzerDownload={(params) => {
+                  const reqUrl = params.url.trim();
+                  const platform = params.platform
+                    ? `${params.platform.charAt(0).toUpperCase()}${params.platform.slice(1)}`
+                    : inferPlatformFromUrl(reqUrl);
+                  const hasActiveDownload = jobsRef.current.some(
+                    (j) => j.kind === 'download' && j.status === 'running'
+                  );
+                  enqueueJob({
+                    id: params.id,
+                    kind: 'download',
+                    title: params.title || reqUrl,
+                    subtitle: `${platform} · MAX · MP4`,
+                    status: hasActiveDownload ? 'queued' : 'running',
+                    progress: hasActiveDownload ? 0 : 1,
+                    stage: hasActiveDownload ? 'Queued' : 'Connecting',
+                    thumbnail: params.thumbnail ?? inferYoutubeThumbFromUrl(reqUrl),
+                    outputDir: settings.videoDownloadDir,
+                    sourceUrl: reqUrl,
+                    downloadQuality: 'lossless',
+                    downloadFormat: 'mp4',
+                    logs: [],
+                    createdAt: Date.now(),
+                  });
+                  void requiemApi.analyzer.downloadBest({
+                    id: params.id,
+                    url: reqUrl,
+                    directUrl: params.directUrl,
+                    title: params.title,
+                    thumbnail: params.thumbnail,
+                  });
+                }}
+                onCancelDownload={(id) => void requiemApi.jobs.cancelDownload(id)}
                 onNotify={(msg) => pushToast(msg)}
               />
             )}
