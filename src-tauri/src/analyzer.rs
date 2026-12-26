@@ -33,10 +33,32 @@ fn analyzer_cache_dir() -> PathBuf {
     d
 }
 
+pub fn validate_tiktok_url(raw: &str) -> Result<String, String> {
+    let trimmed = downloader::validate_http_url(raw)?;
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let host_port = without_scheme
+        .split(&['/', '?', '#'][..])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let host = host_port.split(':').next().unwrap_or("");
+    if host == "tiktok.com" || host.ends_with(".tiktok.com") {
+        Ok(trimmed)
+    } else {
+        Err("Analyzer supports TikTok video links only.".into())
+    }
+}
+
 pub fn load_analyzer_cache() -> Option<AnalyzerCacheState> {
     let path = analyzer_state_path();
     let raw = std::fs::read_to_string(path).ok()?;
     let mut state: AnalyzerCacheState = serde_json::from_str(&raw).ok()?;
+    if validate_tiktok_url(&state.url).is_err() {
+        return None;
+    }
     if !state.cached_video_path.is_empty() && !Path::new(&state.cached_video_path).exists() {
         state.cached_video_path.clear();
     }
@@ -63,7 +85,6 @@ pub fn clear_analyzer_cache() -> Result<(), String> {
 
 async fn invoke_analyzer_worker(
     url: &str,
-    cookie_browser: &str,
     stats_only: bool,
     cache_dir: Option<&Path>,
     cached_video: Option<&str>,
@@ -92,20 +113,11 @@ async fn invoke_analyzer_worker(
     if let Some(cv) = cached_video.filter(|s| !s.is_empty()) {
         args.extend(["--cached-video".into(), cv.to_string()]);
     }
-    if !cookie_browser.is_empty() && cookie_browser != "none" {
-        args.extend(["--cookie-browser".into(), cookie_browser.to_string()]);
-    }
     if let Some(ff) = &bins.ffmpeg {
         args.extend(["--ffmpeg-bin".into(), ff.to_string_lossy().to_string()]);
     }
     if let Some(fp) = &bins.ffprobe {
         args.extend(["--ffprobe-bin".into(), fp.to_string_lossy().to_string()]);
-    }
-    if let Some(yt) = &bins.yt_dlp {
-        args.extend(["--ytdlp-bin".into(), yt.to_string_lossy().to_string()]);
-    }
-    if let Some(nd) = &bins.node {
-        args.extend(["--node-bin".into(), nd.to_string_lossy().to_string()]);
     }
 
     let mut cmd = Command::new(python);
@@ -125,7 +137,7 @@ async fn invoke_analyzer_worker(
             .rev()
             .find(|l| !l.trim().is_empty())
             .map(|l| l.strip_prefix("ERROR:").unwrap_or(l).trim().to_string())
-            .unwrap_or_else(|| "Analyzer failed to inspect URL.".into());
+            .unwrap_or_else(|| "Analyzer failed to inspect TikTok URL.".into());
         return Err(msg);
     }
 
@@ -137,13 +149,10 @@ async fn invoke_analyzer_worker(
     serde_json::from_str::<Value>(json_line).map_err(|e| format!("Invalid analyzer JSON: {e}"))
 }
 
-pub async fn analyze_url_and_cache(
-    url: String,
-    cookie_browser: String,
-) -> Result<AnalyzerCacheState, String> {
-    let trimmed = downloader::validate_http_url(&url)?;
-    // Phase 1: Return telemetry immediately without blocking on preview video download
-    let mut report = invoke_analyzer_worker(&trimmed, &cookie_browser, false, None, None).await?;
+pub async fn analyze_url_and_cache(url: String) -> Result<AnalyzerCacheState, String> {
+    let trimmed = validate_tiktok_url(&url)?;
+    // Phase 1: Fast telemetry without blocking on full video download
+    let mut report = invoke_analyzer_worker(&trimmed, false, None, None).await?;
     if let Some(obj) = report.as_object_mut() {
         obj.insert("cachedVideoPath".into(), Value::String(String::new()));
     }
@@ -165,8 +174,8 @@ pub async fn analyze_url_and_cache(
     Ok(state)
 }
 
-pub async fn cache_active_preview(cookie_browser: String) -> Result<AnalyzerCacheState, String> {
-    let mut existing = load_analyzer_cache().ok_or_else(|| "No active analyzed URL.".to_string())?;
+pub async fn cache_active_preview() -> Result<AnalyzerCacheState, String> {
+    let mut existing = load_analyzer_cache().ok_or_else(|| "No active analyzed TikTok URL.".to_string())?;
     let cache_dir = analyzer_cache_dir();
 
     let bins = resolve_binaries().await;
@@ -180,11 +189,8 @@ pub async fn cache_active_preview(cookie_browser: String) -> Result<AnalyzerCach
 
     let preview_url = existing.report["previewUrl"].as_str().unwrap_or_default().to_string();
     let best_url = existing.report["bestDownloadUrl"].as_str().unwrap_or_default().to_string();
+    let wm_url = existing.report["wmUrl"].as_str().unwrap_or_default().to_string();
     let codec = existing.report["quality"]["codec"].as_str().unwrap_or_default().to_string();
-    let is_photo_only = existing.report["isImageOnly"].as_bool().unwrap_or(false);
-    if is_photo_only {
-        return Ok(existing);
-    }
 
     let mut args: Vec<String> = vec![
         "-u".into(),
@@ -198,23 +204,16 @@ pub async fn cache_active_preview(cookie_browser: String) -> Result<AnalyzerCach
         preview_url,
         "--best-url".into(),
         best_url,
+        "--wm-url".into(),
+        wm_url,
         "--codec".into(),
         codec,
     ];
-    if !cookie_browser.is_empty() && cookie_browser != "none" {
-        args.extend(["--cookie-browser".into(), cookie_browser]);
-    }
     if let Some(ff) = &bins.ffmpeg {
         args.extend(["--ffmpeg-bin".into(), ff.to_string_lossy().to_string()]);
     }
     if let Some(fp) = &bins.ffprobe {
         args.extend(["--ffprobe-bin".into(), fp.to_string_lossy().to_string()]);
-    }
-    if let Some(yt) = &bins.yt_dlp {
-        args.extend(["--ytdlp-bin".into(), yt.to_string_lossy().to_string()]);
-    }
-    if let Some(nd) = &bins.node {
-        args.extend(["--node-bin".into(), nd.to_string_lossy().to_string()]);
     }
 
     let mut cmd = Command::new(python);
@@ -259,11 +258,10 @@ pub async fn cache_active_preview(cookie_browser: String) -> Result<AnalyzerCach
     Ok(existing)
 }
 
-pub async fn refresh_cached_stats(cookie_browser: String) -> Result<AnalyzerCacheState, String> {
-    let mut existing = load_analyzer_cache().ok_or_else(|| "No active analyzed URL.".to_string())?;
+pub async fn refresh_cached_stats() -> Result<AnalyzerCacheState, String> {
+    let mut existing = load_analyzer_cache().ok_or_else(|| "No active analyzed TikTok URL.".to_string())?;
     let fresh = invoke_analyzer_worker(
         &existing.url,
-        &cookie_browser,
         true,
         None,
         Some(&existing.cached_video_path),
@@ -279,6 +277,8 @@ pub async fn refresh_cached_stats(cookie_browser: String) -> Result<AnalyzerCach
             "musicTitle",
             "region",
             "bestDownloadUrl",
+            "previewUrl",
+            "wmUrl",
             "fetchedAt",
         ] {
             if let Some(val) = fresh.get(key) {
@@ -318,7 +318,7 @@ fn sanitize_filename(raw: &str) -> String {
         .collect();
     let trimmed = cleaned.trim_matches(|c: char| c == '.' || c == ' ').to_string();
     if trimmed.is_empty() {
-        "analyzed_video".into()
+        "tiktok_video".into()
     } else {
         trimmed.chars().take(90).collect()
     }
@@ -422,14 +422,14 @@ pub async fn download_best_analyzed<F>(
         }
     }
 
-    // Fallback to standard Requiem yt-dlp downloader (YouTube, Instagram, X, Reddit, etc.)
+    // Fallback to Requiem yt-dlp downloader
     downloader::run_download_job(
         DownloadRequest {
             id,
             url,
             title,
             thumbnail,
-            extractor: None,
+            extractor: Some("Tiktok".into()),
             quality: "lossless".into(),
             format: "mp4".into(),
             no_watermark: true,
@@ -442,4 +442,19 @@ pub async fn download_best_analyzed<F>(
         emit,
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_tiktok_url_allows_tiktok_hosts_and_rejects_others() {
+        assert!(validate_tiktok_url("https://www.tiktok.com/@xiaowis_/video/7723267300106833174").is_ok());
+        assert!(validate_tiktok_url("https://vm.tiktok.com/ZM123456/").is_ok());
+        assert!(validate_tiktok_url("https://vt.tiktok.com/ZS123456/").is_ok());
+        assert!(validate_tiktok_url("https://www.instagram.com/p/DhYNrdMAdJM/").is_err());
+        assert!(validate_tiktok_url("https://youtube.com/watch?v=dQw4w9WgXcQ").is_err());
+        assert!(validate_tiktok_url("file:///C:/Windows/win.ini").is_err());
+    }
 }

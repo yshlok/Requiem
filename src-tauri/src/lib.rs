@@ -548,20 +548,17 @@ fn get_analyzer_cache_cmd() -> Option<analyzer::AnalyzerCacheState> {
 
 #[tauri::command]
 async fn analyze_media_url_cmd(url: String) -> Result<analyzer::AnalyzerCacheState, String> {
-    let cfg = settings_snapshot();
-    analyzer::analyze_url_and_cache(url, cfg.cookie_browser).await
+    analyzer::analyze_url_and_cache(url).await
 }
 
 #[tauri::command]
 async fn cache_analyzer_preview_cmd() -> Result<analyzer::AnalyzerCacheState, String> {
-    let cfg = settings_snapshot();
-    analyzer::cache_active_preview(cfg.cookie_browser).await
+    analyzer::cache_active_preview().await
 }
 
 #[tauri::command]
 async fn refresh_analyzer_stats_cmd() -> Result<analyzer::AnalyzerCacheState, String> {
-    let cfg = settings_snapshot();
-    analyzer::refresh_cached_stats(cfg.cookie_browser).await
+    analyzer::refresh_cached_stats().await
 }
 
 #[tauri::command]

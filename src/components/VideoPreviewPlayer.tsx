@@ -5,6 +5,7 @@ import { requiemApi } from '../api/tauri';
 
 interface VideoPreviewPlayerProps {
   filePath: string;
+  remoteStreamUrl?: string;
   fps?: number | null;
   duration?: number;
   codec?: string;
@@ -35,6 +36,7 @@ function formatClock(sec: number): string {
 
 export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
   filePath,
+  remoteStreamUrl,
   fps,
   duration = 0,
   codec,
@@ -42,7 +44,9 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
   statusNote,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const pendingResumeRef = useRef<{ time: number; play: boolean } | null>(null);
   const [srcUrl, setSrcUrl] = useState<string>('');
+  const [usingRemote, setUsingRemote] = useState(false);
   const [preparing, setPreparing] = useState(false);
   const [proxyTried, setProxyTried] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -64,6 +68,7 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
     try {
       const proxyPath = await requiemApi.media.prepareVideoPreview(pathToConvert);
       if (!cancelledRef.cancelled) {
+        setUsingRemote(false);
         setSrcUrl(convertFileSrc(proxyPath));
       }
     } catch (e) {
@@ -79,31 +84,60 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
 
   useEffect(() => {
     const token = { cancelled: false };
+    setPreviewError(null);
+
+    if (filePath) {
+      // Capture position if seamlessly upgrading from remote stream to local cache
+      const curEl = videoRef.current;
+      if (usingRemote && curEl && curEl.currentTime > 0.1) {
+        pendingResumeRef.current = {
+          time: curEl.currentTime,
+          play: !curEl.paused,
+        };
+      }
+      if (isLikelyWebViewPlayable(filePath, codec)) {
+        setProxyTried(false);
+        setPreparing(false);
+        setUsingRemote(false);
+        setSrcUrl(convertFileSrc(filePath));
+      } else {
+        setSrcUrl('');
+        setUsingRemote(false);
+        void buildProxy(filePath, token);
+      }
+      return () => {
+        token.cancelled = true;
+      };
+    }
+
+    if (remoteStreamUrl) {
+      pendingResumeRef.current = null;
+      setPlaying(false);
+      setCurrentTime(0);
+      setVideoDuration(duration || 0);
+      setProxyTried(false);
+      setPreparing(false);
+      setUsingRemote(true);
+      setSrcUrl(remoteStreamUrl);
+      return () => {
+        token.cancelled = true;
+      };
+    }
+
+    pendingResumeRef.current = null;
     setPlaying(false);
     setCurrentTime(0);
     setVideoDuration(duration || 0);
     setVideoDim(null);
-    setPreviewError(null);
-
-    if (!filePath) {
-      setSrcUrl('');
-      setPreparing(false);
-      return;
-    }
-
-    if (isLikelyWebViewPlayable(filePath, codec)) {
-      setProxyTried(false);
-      setPreparing(false);
-      setSrcUrl(convertFileSrc(filePath));
-    } else {
-      setSrcUrl('');
-      void buildProxy(filePath, token);
-    }
+    setUsingRemote(false);
+    setSrcUrl('');
+    setPreparing(false);
 
     return () => {
       token.cancelled = true;
     };
-  }, [filePath, codec]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filePath, remoteStreamUrl, codec]);
 
   const togglePlay = () => {
     const v = videoRef.current;
@@ -142,6 +176,7 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
               ref={videoRef}
               key={srcUrl}
               src={srcUrl}
+              poster={posterUrl}
               muted={muted}
               playsInline
               preload="auto"
@@ -157,10 +192,21 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
                 if (el.videoWidth > 0 && el.videoHeight > 0) {
                   setVideoDim({ w: el.videoWidth, h: el.videoHeight });
                 }
+                if (pendingResumeRef.current) {
+                  const { time, play } = pendingResumeRef.current;
+                  pendingResumeRef.current = null;
+                  el.currentTime = Math.min(time, el.duration || time);
+                  if (play) {
+                    void el.play().catch(() => {});
+                  }
+                }
               }}
               onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
               onError={() => {
-                if (!proxyTried && filePath) {
+                if (usingRemote) {
+                  setUsingRemote(false);
+                  setSrcUrl('');
+                } else if (!proxyTried && filePath) {
                   const token = { cancelled: false };
                   void buildProxy(filePath, token);
                 } else {

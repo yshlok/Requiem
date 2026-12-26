@@ -577,6 +577,7 @@ export interface AnalyzerReport {
   thumbnail: string;
   bestDownloadUrl: string;
   previewUrl?: string;
+  wmUrl?: string;
   streams: AnalyzerStreamItem[];
   cachedVideoPath: string;
   fetchedAt: number;

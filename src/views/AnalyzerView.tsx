@@ -265,8 +265,10 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
         return;
       }
       setUrlInput(clip);
-      if (/^https?:\/\//i.test(clip)) {
+      if (/^https?:\/\/(?:[a-z0-9-]+\.)*tiktok\.com\//i.test(clip)) {
         void handleAnalyze(clip);
+      } else {
+        onNotify('Paste a TikTok video link.');
       }
     } catch {
       onNotify('Could not read clipboard.');
@@ -363,7 +365,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
         <div>
           <h1 className="rq-page-title">Analyzer</h1>
           <p className="rq-page-subtitle">
-            Media statistics, shadowban status & stream info
+            TikTok stats, shadowban check & stream telemetry
           </p>
         </div>
 
@@ -410,7 +412,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
               type="text"
               className="rq-input"
               style={{ paddingLeft: '38px', paddingRight: urlInput ? '36px' : undefined }}
-              placeholder="Paste video URL..."
+              placeholder="Paste TikTok video URL..."
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
               onKeyDown={(e) => {
@@ -495,6 +497,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
 
             <VideoPreviewPlayer
               filePath={cache?.cachedVideoPath || ''}
+              remoteStreamUrl={report?.previewUrl || report?.bestDownloadUrl || undefined}
               fps={report?.quality.fps || null}
               duration={report?.duration || 0}
               codec={report?.quality.codec}

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-Requiem Analyzer Worker
+Requiem TikTok Analyzer Worker
 
-Extracts rich post statistics, metadata, shadowban/FYP signals, MP4 atom
-signatures (Shore/encoder tags), HDR color telemetry, and stream quality
-tables for TikTok, YouTube, Instagram, X, Reddit, etc.
+Fast, TikTok-dedicated extractor for live post telemetry, FYP / shadowban flags,
+MP4 atom watermarks (ShoreUploader tags), HDR / stream telemetry, and
+multi-connection cached H.264/AAC preview preparation.
 
 Modes:
-  - analyze:     Full inspection + optional local video cache download
-  - stats-only:  Lightweight stats & shadowban refresh (no video download/ffprobe)
+  - analyze:     Fast telemetry + ffprobe + MP4 signature scan
+  - stats-only:  Ultra-fast live counters & shadowban refresh
+  - cache-only:  Parallel Range CDN download + WebView-safe preview normalization
 """
 
 import argparse
@@ -18,7 +19,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import struct
 import subprocess
 import sys
@@ -30,7 +30,7 @@ import urllib.request
 NO_WINDOWS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 UA_BROWSER = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 )
 
 
@@ -50,21 +50,17 @@ def run_capture(cmd: List[str], timeout: int = 30) -> subprocess.CompletedProces
     )
 
 
-def detect_platform(url: str) -> str:
-    u = url.lower()
-    if any(h in u for h in ("tiktok.com", "vt.tiktok.", "vm.tiktok.")):
-        return "tiktok"
-    if any(h in u for h in ("youtube.com", "youtu.be")):
-        return "youtube"
-    if "instagram.com" in u:
-        return "instagram"
-    if any(h in u for h in ("x.com", "twitter.com")):
-        return "twitter"
-    if any(h in u for h in ("reddit.com", "redd.it")):
-        return "reddit"
-    if "twitch.tv" in u:
-        return "twitch"
-    return "universal"
+def validate_tiktok_url(url: str) -> str:
+    trimmed = url.strip()
+    if not trimmed or trimmed.startswith("-") or len(trimmed) > 2048:
+        raise ValueError("Invalid TikTok URL.")
+    parsed = urllib.parse.urlparse(trimmed)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not host:
+        raise ValueError("Invalid URL scheme (only http/https supported).")
+    if not (host == "tiktok.com" or host.endswith(".tiktok.com")):
+        raise ValueError("Analyzer supports TikTok video links only.")
+    return trimmed
 
 
 def safe_int(val: Any) -> Optional[int]:
@@ -106,8 +102,24 @@ def parse_fps(rate_str: Optional[str]) -> float:
         return 0.0
 
 
+def _fetch_range_bytes(video_url: str, rng: str) -> bytes:
+    try:
+        req = urllib.request.Request(
+            video_url,
+            headers={
+                "User-Agent": UA_BROWSER,
+                "Referer": "https://www.tiktok.com/",
+                "Range": rng,
+            },
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.read(524288)
+    except Exception:
+        return b""
+
+
 def inspect_mp4_shore_signature(video_url: str, local_file: Optional[str] = None) -> List[str]:
-    """Scan start & end 512KB of an MP4 for ShoreUploader / custom ©ART / ©cmt watermarks."""
+    """Scan start & end 512KB of a TikTok MP4 in parallel for ShoreUploader / ©ART / ©cmt watermarks."""
     chunks: List[bytes] = []
     if local_file and os.path.isfile(local_file):
         sz = os.path.getsize(local_file)
@@ -117,16 +129,8 @@ def inspect_mp4_shore_signature(video_url: str, local_file: Optional[str] = None
                 fh.seek(max(0, sz - 524288))
                 chunks.append(fh.read(524288))
     elif video_url and video_url.startswith("https://"):
-        for rng in ("bytes=0-524287", "bytes=-524288"):
-            try:
-                req = urllib.request.Request(
-                    video_url,
-                    headers={"User-Agent": UA_BROWSER, "Range": rng},
-                )
-                with urllib.request.urlopen(req, timeout=6) as resp:
-                    chunks.append(resp.read(524288))
-            except Exception:
-                pass
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            chunks = list(pool.map(lambda r: _fetch_range_bytes(video_url, r), ("bytes=0-524287", "bytes=-524288")))
 
     tags: List[str] = []
     for buf in chunks:
@@ -154,8 +158,6 @@ def inspect_mp4_shore_signature(video_url: str, local_file: Optional[str] = None
                 continue
             if re.match(r"^patched\s+by\s+shore\s*uploader", raw_txt, re.I):
                 val = "Shore Patched"
-            elif re.match(r"^patched\s+by\s+", raw_txt, re.I):
-                val = raw_txt[:60]
             else:
                 val = raw_txt[:60]
             if val not in tags:
@@ -163,26 +165,17 @@ def inspect_mp4_shore_signature(video_url: str, local_file: Optional[str] = None
     return tags[:4]
 
 
-def platform_referer(url: str) -> str:
-    p = detect_platform(url)
-    if p == "instagram":
-        return "https://www.instagram.com/"
-    if p == "tiktok":
-        return "https://www.tiktok.com/"
-    if p == "twitter":
-        return "https://x.com/"
-    if p == "youtube":
-        return "https://www.youtube.com/"
-    return ""
-
-
-def probe_stream_with_ffprobe(ffprobe_bin: str, target: str, referer: str = "") -> Dict[str, Any]:
+def probe_stream_with_ffprobe(ffprobe_bin: str, target: str) -> Dict[str, Any]:
     try:
         cmd = [ffprobe_bin, "-v", "error"]
         if target.startswith("http"):
-            cmd.extend(["-user_agent", UA_BROWSER, "-rw_timeout", "10000000"])
-            if referer:
-                cmd.extend(["-headers", f"Referer: {referer}\r\n"])
+            cmd.extend([
+                "-user_agent", UA_BROWSER,
+                "-headers", "Referer: https://www.tiktok.com/\r\n",
+                "-rw_timeout", "7000000",
+                "-analyzeduration", "1000000",
+                "-probesize", "1048576",
+            ])
         cmd.extend([
             "-show_entries",
             "format=size,bit_rate,duration:stream=codec_type,codec_name,profile,width,height,r_frame_rate,avg_frame_rate,bit_rate,color_transfer,color_primaries,pix_fmt",
@@ -190,7 +183,7 @@ def probe_stream_with_ffprobe(ffprobe_bin: str, target: str, referer: str = "") 
             "json",
             target,
         ])
-        res = run_capture(cmd, timeout=15)
+        res = run_capture(cmd, timeout=10)
         if res.returncode != 0 or not res.stdout.strip():
             return {}
         data = json.loads(res.stdout)
@@ -224,26 +217,27 @@ def probe_stream_with_ffprobe(ffprobe_bin: str, target: str, referer: str = "") 
         return {}
 
 
-def fetch_tikwm(url: str) -> Optional[Dict[str, Any]]:
-    api_url = f"https://www.tikwm.com/api/?url={urllib.parse.quote(url, safe='')}&hd=1"
+def fetch_tikwm(url: str, hd: bool = True) -> Optional[Dict[str, Any]]:
+    hd_flag = "1" if hd else "0"
+    api_url = f"https://www.tikwm.com/api/?url={urllib.parse.quote(url, safe='')}&hd={hd_flag}"
     for attempt in range(2):
         try:
             req = urllib.request.Request(
                 api_url,
                 headers={"User-Agent": UA_BROWSER, "Accept": "application/json"},
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=8) as resp:
                 payload = json.loads(resp.read().decode("utf-8", errors="replace"))
             if int(payload.get("code", -1)) == 0 and isinstance(payload.get("data"), dict):
                 return payload["data"]
         except Exception:
             if attempt == 0:
-                time.sleep(0.8)
+                time.sleep(0.4)
     return None
 
 
 def fetch_tiktok_direct_item(url: str) -> Tuple[Optional[Dict[str, Any]], Optional[int]]:
-    """Fast optional direct HTML rehydration check (gracefully skips if ISP blocks tiktok.com)."""
+    """Fast 0.7s optional direct HTML rehydration check (never delays when ISP blocks tiktok.com)."""
     try:
         req = urllib.request.Request(
             url,
@@ -253,7 +247,7 @@ def fetch_tiktok_direct_item(url: str) -> Tuple[Optional[Dict[str, Any]], Option
                 "Accept-Language": "en-US,en;q=0.9",
             },
         )
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
+        with urllib.request.urlopen(req, timeout=0.7) as resp:
             html = resp.read().decode("utf-8", errors="replace")
         m = re.search(
             r"<script[^>]*id=['\"]__UNIVERSAL_DATA_FOR_REHYDRATION__['\"][^>]*>(.*?)</script>",
@@ -278,7 +272,7 @@ def extract_tiktok_report(
     cached_video_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     with ThreadPoolExecutor(max_workers=2) as pool:
-        tw_fut = pool.submit(fetch_tikwm, url)
+        tw_fut = pool.submit(fetch_tikwm, url, not stats_only)
         direct_fut = pool.submit(fetch_tiktok_direct_item, url) if not stats_only else None
         tw = tw_fut.result()
         direct_item, direct_status = direct_fut.result() if direct_fut else (None, None)
@@ -377,7 +371,6 @@ def extract_tiktok_report(
                 duration = pinfo.get("duration") or duration
                 hdr_signal = pinfo.get("hdrSignal") or hdr_signal
 
-        # Populate structured quality streams
         for b in (di_video.get("bitrateInfo") or [])[:12]:
             pa = b.get("PlayAddr") or {}
             bw = safe_int(pa.get("Width") or b.get("width"))
@@ -430,6 +423,15 @@ def extract_tiktok_report(
     if mp4_tags and "Shore Patched" not in mp4_tags:
         source_label = mp4_tags[0]
 
+    tw_music = tw.get("music_info") if isinstance(tw.get("music_info"), dict) else {}
+    di_music = di.get("music") if isinstance(di.get("music"), dict) else {}
+    m_title = str(tw_music.get("title") or di_music.get("title") or "").strip()
+    m_author = str(tw_music.get("author") or di_music.get("authorName") or "").strip()
+    if m_title and m_author and m_author.lower() not in m_title.lower():
+        music_label = f"{m_title} · {m_author}"
+    else:
+        music_label = m_title or m_author
+
     return {
         "platform": "tiktok",
         "url": url,
@@ -467,412 +469,115 @@ def extract_tiktok_report(
             "hdrSignal": hdr_signal,
             "vqScore": vq_score,
         },
-        "musicTitle": str((tw.get("music_info") or {}).get("title") or (di.get("music") or {}).get("title") or ""),
+        "musicTitle": music_label,
         "thumbnail": str(tw.get("origin_cover") or tw.get("cover") or ""),
         "bestDownloadUrl": best_url,
         "previewUrl": play_url or best_url,
+        "wmUrl": wm_url,
         "streams": streams[:8],
     }
 
 
-def parse_abbreviated_count(raw: str) -> Optional[int]:
-    s = raw.strip().replace(",", "").upper()
-    m = re.match(r"^([\d.]+)\s*([KMB])?$", s)
-    if not m:
-        return None
-    try:
-        val = float(m.group(1))
-    except ValueError:
-        return None
-    mult = {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000}.get(m.group(2) or "", 1)
-    n = int(round(val * mult))
-    return n if n >= 0 else None
-
-
-def _unescape_json_str(raw: str) -> str:
-    try:
-        return str(json.loads(f'"{raw}"'))
-    except Exception:
-        return raw.replace(r"\/", "/")
-
-
-def fetch_instagram_post_extras(url: str) -> Dict[str, Any]:
-    out: Dict[str, Any] = {}
-    try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            txt = resp.read().decode("utf-8", "replace")
-
-        pic_m = re.search(r'"profile_pic_url":"((?:[^"\\]|\\.)+)"', txt)
-        if pic_m:
-            out["authorAvatar"] = _unescape_json_str(pic_m.group(1))
-
-        # Song / original sound extraction from embedded GraphQL clips_metadata
-        music_m = re.search(
-            r'"music_asset_info":\{[^}]*"title":"((?:[^"\\]|\\.)+)"[^}]*"display_artist":"((?:[^"\\]|\\.)*)"',
-            txt,
-        )
-        if not music_m:
-            music_m = re.search(
-                r'"music_asset_info":\{[^}]*"display_artist":"((?:[^"\\]|\\.)*)"[^}]*"title":"((?:[^"\\]|\\.)+)"',
-                txt,
-            )
-            if music_m:
-                artist = _unescape_json_str(music_m.group(1)).strip()
-                track = _unescape_json_str(music_m.group(2)).strip()
-                out["musicTitle"] = f"{track} · {artist}" if artist and track else (track or artist)
-        else:
-            track = _unescape_json_str(music_m.group(1)).strip()
-            artist = _unescape_json_str(music_m.group(2)).strip()
-            out["musicTitle"] = f"{track} · {artist}" if artist and track else (track or artist)
-
-        if not out.get("musicTitle"):
-            orig_m = re.search(r'"original_audio_title":"((?:[^"\\]|\\.)+)"', txt)
-            if orig_m:
-                out["musicTitle"] = _unescape_json_str(orig_m.group(1)).strip()
-
-        loc_m = re.search(r'"location":\{[^}]*"(?:name|city|short_name)":"((?:[^"\\]|\\.)+)"', txt)
-        if loc_m:
-            out["region"] = _unescape_json_str(loc_m.group(1)).strip()
-
-        for vkey in ("play_count", "video_view_count", "fb_play_count"):
-            vm = re.search(rf'"{vkey}":(\d+)', txt)
-            if vm:
-                out["views"] = safe_int(vm.group(1))
-                break
-    except Exception:
-        pass
-    return out
-
-
-def fetch_instagram_profile_meta(handle: str) -> Dict[str, Any]:
-    out: Dict[str, Any] = {}
-    clean = handle.strip().lstrip("@")
-    if not clean or clean.isdigit():
-        return out
-    try:
-        req = urllib.request.Request(
-            f"https://www.instagram.com/{urllib.parse.quote(clean)}/",
-            headers={
-                "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            txt = resp.read().decode("utf-8", "replace")
-        fol_m = re.search(r'([\d.,]+[KMB]?)\s+Followers', txt, re.I)
-        if fol_m:
-            out["authorFollowers"] = parse_abbreviated_count(fol_m.group(1))
-        img_m = re.search(
-            r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
-            txt,
-            re.I,
-        )
-        if img_m:
-            out["authorAvatar"] = img_m.group(1).replace("&amp;", "&")
-    except Exception:
-        pass
-    return out
-
-
-def extract_ytdlp_report(
-    url: str,
-    platform: str,
-    ytdlp_bin: str,
-    node_bin: str,
-    ffprobe_bin: str = "",
-    cookie_browser: str = "",
-    stats_only: bool = False,
-) -> Dict[str, Any]:
-    cmd = [ytdlp_bin, "-J", "--no-playlist", "--no-warnings", "--no-check-certificates"]
-    if node_bin and os.path.isfile(node_bin):
-        cmd.extend(["--js-runtimes", f"node:{node_bin}"])
-    else:
-        cmd.extend(["--js-runtimes", "node"])
-    if cookie_browser and cookie_browser != "none":
-        cmd.extend(["--cookies-from-browser", cookie_browser])
-    cmd.extend(["--", url])
-
-    res = run_capture(cmd, timeout=35)
-    if res.returncode != 0 or not res.stdout.strip():
-        raise RuntimeError(res.stderr.strip().splitlines()[-1] if res.stderr.strip() else "Failed to fetch media info.")
-
-    j = json.loads(res.stdout)
-    if j.get("_type") == "playlist" or isinstance(j.get("entries"), list):
-        entries = [e for e in (j.get("entries") or []) if isinstance(e, dict)]
-        chosen = next(
-            (
-                e
-                for e in entries
-                if any(
-                    f.get("vcodec") not in (None, "none") or f.get("ext") == "mp4"
-                    for f in (e.get("formats") or [])
-                )
-                or e.get("vcodec") not in (None, "none")
-            ),
-            entries[0] if entries else None,
-        )
-        if chosen:
-            parent_meta = {k: v for k, v in j.items() if k != "entries" and v is not None}
-            j = {**parent_meta, **chosen}
-
-    views = safe_int(j.get("view_count") or j.get("play_count") or j.get("video_view_count"))
-    likes = safe_int(j.get("like_count"))
-    comments = safe_int(j.get("comment_count"))
-    shares = safe_int(j.get("repost_count") or j.get("reshare_count"))
-
-    avail = str(j.get("availability") or "public")
-    age_limit = safe_int(j.get("age_limit")) or 0
-    shadow_reasons: List[str] = []
-    if avail not in ("public", "None", ""):
-        shadow_reasons.append(f"Visibility: {avail}")
-    if age_limit >= 18:
-        shadow_reasons.append(f"Age-restricted ({age_limit}+)")
-
-    if shadow_reasons:
-        shadow_status = "flagged"
-        shadow_label = "Restricted"
-        shadow_detail = " · ".join(shadow_reasons)
-    else:
-        shadow_status = "clear"
-        shadow_label = "No"
-        shadow_detail = "Publicly indexed · No age or visibility restrictions"
-
-    formats = j.get("formats") or []
-    vid_fmts = [f for f in formats if f.get("vcodec") not in (None, "none") and safe_int(f.get("width"))]
-    vid_fmts.sort(
-        key=lambda f: (
-            min(safe_int(f.get("width")) or 0, safe_int(f.get("height")) or 0),
-            safe_float(f.get("fps")) or 0.0,
-            safe_float(f.get("vbr") or f.get("tbr")) or 0.0,
-        ),
-        reverse=True,
-    )
-
-    muxed_fmts = [
-        f
-        for f in formats
-        if f.get("ext") == "mp4"
-        and str(f.get("url") or "").startswith("https://")
-        and (
-            (f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none"))
-            or (f.get("vcodec") is None and f.get("acodec") is None and str(f.get("format_id") or "") in ("1", "2", "3"))
-        )
-    ]
-    if not vid_fmts and muxed_fmts:
-        vid_fmts = muxed_fmts
-
-    best_f = vid_fmts[0] if vid_fmts else {}
-    width = safe_int(best_f.get("width") or j.get("width"))
-    height = safe_int(best_f.get("height") or j.get("height"))
-    fps = safe_float(best_f.get("fps") or j.get("fps")) or 0.0
-    vbr_kbps = safe_float(best_f.get("vbr") or best_f.get("tbr") or j.get("vbr") or j.get("tbr")) or 0.0
-    bitrate_bps = int(vbr_kbps * 1000)
-    size_bytes = safe_int(best_f.get("filesize") or best_f.get("filesize_approx") or j.get("filesize") or j.get("filesize_approx")) or 0
-    codec = str(best_f.get("vcodec") or j.get("vcodec") or "")
-    dyn_range = str(best_f.get("dynamic_range") or j.get("dynamic_range") or "SDR")
-    duration = safe_float(j.get("duration")) or 0.0
-    if size_bytes == 0 and bitrate_bps > 0 and duration > 0:
-        size_bytes = int((bitrate_bps / 8.0) * duration)
-
-    has_any_video = bool(vid_fmts) or bool(muxed_fmts) or (j.get("vcodec") not in (None, "none"))
-    is_image_only = not has_any_video
-
-    # Select fast progressive MP4 preview URL (essential for Instagram/X progressive H.264 streams)
-    preview_url = ""
-    if muxed_fmts:
-        under_1080 = [
-            f
-            for f in muxed_fmts
-            if (min(safe_int(f.get("width")) or 0, safe_int(f.get("height")) or 0) <= 1080)
-        ]
-        cand_list = under_1080 or muxed_fmts
-        cand_list.sort(
-            key=lambda f: min(safe_int(f.get("width")) or 0, safe_int(f.get("height")) or 0),
-            reverse=True,
-        )
-        preview_url = str(cand_list[0].get("url") or "")
-
-    raw_title = str(j.get("title") or "").strip()
-    raw_desc = str(j.get("description") or "").strip()
-    if platform == "instagram":
-        author_handle = str(j.get("channel") or j.get("uploader_id") or j.get("uploader") or "")
-        author_name = str(j.get("uploader") or j.get("channel") or author_handle)
-        if (not raw_title or re.match(r"^(?:video|photo|reel|post)\s+by\s+", raw_title, re.I)) and raw_desc:
-            display_title = raw_desc
-        else:
-            display_title = raw_title or raw_desc or url
-    else:
-        author_handle = str(j.get("uploader_id") or j.get("channel") or j.get("uploader") or "")
-        author_name = str(j.get("channel") or j.get("uploader") or "")
-        display_title = raw_title or raw_desc or url
-
-    author_avatar = ""
-    author_followers = safe_int(j.get("channel_follower_count"))
-    region_val = ""
-    music_title = str(j.get("track") or "")
-
-    # Enrich missing duration/FPS/byte size/HDR signal + Instagram creator/music telemetry in parallel
-    ig_post_fut = None
-    ig_prof_fut = None
-    probe_fut = None
-    probe_target = str(best_f.get("url") or preview_url or "")
-    need_probe = (
-        not stats_only
-        and not is_image_only
-        and bool(ffprobe_bin)
-        and (fps <= 0.0 or duration <= 0.0 or size_bytes <= 0)
-        and probe_target.startswith("https://")
-    )
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        if need_probe:
-            probe_fut = pool.submit(probe_stream_with_ffprobe, ffprobe_bin, probe_target, platform_referer(url))
-        if platform == "instagram":
-            ig_post_fut = pool.submit(fetch_instagram_post_extras, url)
-            if not stats_only:
-                ig_prof_fut = pool.submit(fetch_instagram_profile_meta, author_handle)
-        if probe_fut:
-            pinfo = probe_fut.result()
-            if pinfo:
-                width = width or pinfo.get("width")
-                height = height or pinfo.get("height")
-                fps = fps if fps > 0.0 else (pinfo.get("fps") or 0.0)
-                if not codec or codec == "none":
-                    codec = str(pinfo.get("codec") or "")
-                bitrate_bps = bitrate_bps or (pinfo.get("bitrateBps") or 0)
-                size_bytes = size_bytes or (pinfo.get("bytes") or 0)
-                duration = duration if duration > 0.0 else (pinfo.get("duration") or 0.0)
-                if pinfo.get("hdrSignal"):
-                    dyn_range = str(pinfo["hdrSignal"])
-        if ig_post_fut:
-            ig_extra = ig_post_fut.result()
-            author_avatar = ig_extra.get("authorAvatar") or author_avatar
-            music_title = ig_extra.get("musicTitle") or music_title
-            region_val = ig_extra.get("region") or region_val
-            if views is None and ig_extra.get("views") is not None:
-                views = ig_extra["views"]
-        if ig_prof_fut:
-            prof_extra = ig_prof_fut.result()
-            if author_followers is None and prof_extra.get("authorFollowers") is not None:
-                author_followers = prof_extra["authorFollowers"]
-            if not author_avatar and prof_extra.get("authorAvatar"):
-                author_avatar = prof_extra["authorAvatar"]
-
-    if size_bytes == 0 and bitrate_bps > 0 and duration > 0:
-        size_bytes = int((bitrate_bps / 8.0) * duration)
-
-    streams: List[Dict[str, Any]] = []
-    if not stats_only:
-        seen_keys = set()
-        for idx, f in enumerate(vid_fmts[:16]):
-            fw = safe_int(f.get("width")) or 0
-            fh = safe_int(f.get("height")) or 0
-            ffps = safe_float(f.get("fps")) or 0.0
-            fc = str(f.get("vcodec") or "").split(".")[0]
-            k = (fw, fh, ffps, fc)
-            if k in seen_keys:
-                continue
-            seen_keys.add(k)
-            f_kbps = safe_float(f.get("vbr") or f.get("tbr")) or 0.0
-            f_bps = int(f_kbps * 1000) or (bitrate_bps if idx == 0 else 0)
-            f_bytes = safe_int(f.get("filesize") or f.get("filesize_approx")) or 0
-            if idx == 0 and fw == (width or 0) and fh == (height or 0):
-                if ffps <= 0.0 and fps > 0.0:
-                    ffps = fps
-                if f_bytes <= 0 and size_bytes > 0:
-                    f_bytes = size_bytes
-            if f_bytes <= 0 and f_bps > 0 and duration > 0:
-                f_bytes = int((f_bps / 8.0) * duration)
-            streams.append({
-                "label": str(f.get("format_note") or f.get("format_id") or "stream"),
-                "width": fw,
-                "height": fh,
-                "fps": ffps,
-                "bitrateBps": f_bps,
-                "codec": fc or (codec.split(".")[0] if idx == 0 else ""),
-                "bytes": f_bytes,
-                "url": "",
-            })
-
-    upload_ts = safe_int(j.get("timestamp"))
-    if upload_ts is None and isinstance(j.get("upload_date"), str) and len(j["upload_date"]) == 8:
-        try:
-            upload_ts = int(time.mktime(time.strptime(j["upload_date"], "%Y%m%d")))
-        except Exception:
-            upload_ts = None
-
-    return {
-        "platform": platform,
-        "url": url,
-        "id": str(j.get("id") or ""),
-        "title": display_title,
-        "authorHandle": author_handle,
-        "authorName": author_name,
-        "authorAvatar": author_avatar,
-        "authorFollowers": author_followers,
-        "region": region_val,
-        "createdTime": upload_ts,
-        "duration": duration,
-        "sourceLabel": str(j.get("extractor_key") or platform).title(),
-        "shoreTags": [],
-        "isImageOnly": is_image_only,
-        "statistics": {
-            "views": views,
-            "likes": likes,
-            "comments": comments,
-            "favorites": None,
-            "shares": shares,
-            "downloads": None,
-        },
-        "shadowban": {
-            "status": shadow_status,
-            "label": shadow_label,
-            "detail": shadow_detail,
-        },
-        "quality": {
-            "width": width,
-            "height": height,
-            "fps": fps,
-            "codec": (codec.split(".")[0] if codec and codec != "none" else ("image" if is_image_only else "h264")),
-            "bitrateBps": bitrate_bps,
-            "bytes": size_bytes,
-            "hdrSignal": dyn_range,
-            "vqScore": None,
-        },
-        "musicTitle": music_title,
-        "thumbnail": str(j.get("thumbnail") or ""),
-        "bestDownloadUrl": "",
-        "previewUrl": preview_url,
-        "streams": streams[:8],
-    }
-
-
-def probe_local_video_codec(ffprobe_bin: str, file_path: Path) -> str:
+def probe_local_video_codecs(ffprobe_bin: str, file_path: Path) -> Tuple[str, str]:
     try:
         res = run_capture(
             [
                 ffprobe_bin,
                 "-v",
                 "error",
-                "-select_streams",
-                "v:0",
                 "-show_entries",
-                "stream=codec_name",
+                "stream=codec_type,codec_name",
                 "-of",
-                "default=noprint_wrappers=1:nokey=1",
+                "json",
                 str(file_path),
             ],
             timeout=8,
         )
-        return res.stdout.strip().lower() if res.returncode == 0 else ""
+        if res.returncode != 0 or not res.stdout.strip():
+            return "", ""
+        streams = json.loads(res.stdout).get("streams") or []
+        vcodec = next((str(s.get("codec_name") or "").lower() for s in streams if s.get("codec_type") == "video"), "")
+        acodec = next((str(s.get("codec_name") or "").lower() for s in streams if s.get("codec_type") == "audio"), "")
+        return vcodec, acodec
     except Exception:
-        return ""
+        return "", ""
+
+
+def download_cdn_stream_fast(stream_url: str, raw_tmp: Path, max_bytes: int) -> bool:
+    hdrs = {"User-Agent": UA_BROWSER, "Referer": "https://www.tiktok.com/"}
+    head_len = 0
+    accept_ranges = False
+    try:
+        head_req = urllib.request.Request(stream_url, method="HEAD", headers=hdrs)
+        with urllib.request.urlopen(head_req, timeout=8) as hr:
+            head_len = int(hr.headers.get("Content-Length") or 0)
+            accept_ranges = "bytes" in (hr.headers.get("Accept-Ranges") or "").lower()
+    except Exception:
+        head_len = 0
+        accept_ranges = False
+
+    if head_len > max_bytes:
+        return False
+
+    # Parallel 8-thread Range download in 4MB chunks for large/unthrottled CDN videos
+    if accept_ranges and head_len > 2 * 1024 * 1024:
+        raw_tmp.unlink(missing_ok=True)
+        try:
+            with open(raw_tmp, "wb") as fh:
+                fh.truncate(head_len)
+            chunk_sz = 4 * 1024 * 1024
+            ranges = [
+                (off, min(head_len - 1, off + chunk_sz - 1))
+                for off in range(0, head_len, chunk_sz)
+            ]
+
+            def fetch_part(pair: Tuple[int, int]) -> bool:
+                s, e = pair
+                expected = (e - s) + 1
+                for attempt in range(2):
+                    try:
+                        req = urllib.request.Request(
+                            stream_url,
+                            headers={**hdrs, "Range": f"bytes={s}-{e}"},
+                        )
+                        with urllib.request.urlopen(req, timeout=25) as resp:
+                            buf = resp.read()
+                        if len(buf) != expected:
+                            raise RuntimeError("incomplete chunk")
+                        with open(raw_tmp, "r+b") as out_f:
+                            out_f.seek(s)
+                            out_f.write(buf)
+                        return True
+                    except Exception:
+                        if attempt == 0:
+                            time.sleep(0.2)
+                return False
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(fetch_part, ranges))
+            if all(results) and raw_tmp.is_file() and raw_tmp.stat().st_size == head_len:
+                return True
+        except Exception:
+            pass
+        raw_tmp.unlink(missing_ok=True)
+
+    # Single-connection streaming fallback
+    try:
+        req = urllib.request.Request(stream_url, headers=hdrs)
+        downloaded = 0
+        with urllib.request.urlopen(req, timeout=75) as resp, open(raw_tmp, "wb") as out_f:
+            while True:
+                chunk = resp.read(262144)
+                if not chunk:
+                    break
+                downloaded += len(chunk)
+                if downloaded > max_bytes:
+                    raise RuntimeError("Preview stream exceeds size guard")
+                out_f.write(chunk)
+        return raw_tmp.is_file() and raw_tmp.stat().st_size > 10_000
+    except Exception:
+        raw_tmp.unlink(missing_ok=True)
+        return False
 
 
 def normalize_preview_mp4(
@@ -882,15 +587,20 @@ def normalize_preview_mp4(
     dest_file: Path,
     codec_hint: str = "",
 ) -> bool:
-    actual_codec = probe_local_video_codec(ffprobe_bin, src_file) or codec_hint.lower()
-    if not actual_codec:
+    vcodec, acodec = probe_local_video_codecs(ffprobe_bin, src_file)
+    vcodec = vcodec or codec_hint.lower()
+    if not vcodec:
         return False
-    need_transcode = any(c in actual_codec for c in ("hevc", "h265", "hev1", "hvc1", "vp9", "vp09", "av1", "av01"))
+    need_transcode = any(c in vcodec for c in ("hevc", "h265", "hev1", "hvc1", "bytevc1", "vp9", "vp09", "av1", "av01"))
     tmp_out = dest_file.with_suffix(".norm.mp4")
     tmp_out.unlink(missing_ok=True)
+
     if not need_transcode:
+        audio_args = ["-c:a", "copy"] if acodec == "aac" else ["-c:a", "aac", "-b:a", "128k"]
+        if not acodec:
+            audio_args = ["-an"]
         fast_copy = run_capture(
-            [ffmpeg_bin, "-y", "-v", "error", "-i", str(src_file), "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp_out)],
+            [ffmpeg_bin, "-y", "-v", "error", "-i", str(src_file), "-c:v", "copy", *audio_args, "-movflags", "+faststart", str(tmp_out)],
             timeout=25,
         )
         if fast_copy.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 10_000:
@@ -898,6 +608,7 @@ def normalize_preview_mp4(
             return True
         tmp_out.unlink(missing_ok=True)
 
+    # Transcode HEVC/ByteVC1/VP9/AV1 into H.264/AAC MP4 for WebView2 playback
     for v_enc in (
         ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "23"],
         ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "22"],
@@ -908,7 +619,7 @@ def normalize_preview_mp4(
             *v_enc, "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp_out),
         ]
-        res = run_capture(cmd, timeout=55)
+        res = run_capture(cmd, timeout=60)
         if res.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 10_000:
             os.replace(tmp_out, dest_file)
             return True
@@ -922,108 +633,55 @@ def cache_playable_preview(
     cache_dir: Path,
     ffmpeg_bin: str,
     ffprobe_bin: str,
-    ytdlp_bin: str,
-    node_bin: str,
-    cookie_browser: str = "",
 ) -> str:
     """Downloads a fast playable H.264/AAC MP4 preview into cache_dir for instant playback."""
-    if report.get("isImageOnly"):
-        return ""
     cache_dir.mkdir(parents=True, exist_ok=True)
     h = hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
     dest = cache_dir / f"preview_{h}.mp4"
     if dest.is_file() and dest.stat().st_size > 10_000:
         return str(dest)
 
-    # Clear older cached previews so only the active link's video stays on disk
     for old in cache_dir.glob("preview_*.mp4"):
         if old != dest:
             old.unlink(missing_ok=True)
 
-    tmp_dest = cache_dir / f"preview_{h}.tmp.mp4"
-    tmp_dest.unlink(missing_ok=True)
-
     max_preview_bytes = 250 * 1024 * 1024
-    preview_url = str(report.get("previewUrl") or report.get("bestDownloadUrl") or "")
-    best_url = str(report.get("bestDownloadUrl") or "")
-    stream_url = preview_url if preview_url.startswith("https://") else best_url
-    referer = platform_referer(url)
-    if stream_url.startswith("https://"):
-        raw_tmp = cache_dir / f"preview_{h}.raw.mp4"
-        raw_tmp.unlink(missing_ok=True)
-        try:
-            hdrs = {"User-Agent": UA_BROWSER}
-            if referer:
-                hdrs["Referer"] = referer
-            req = urllib.request.Request(stream_url, headers=hdrs)
-            downloaded = 0
-            with urllib.request.urlopen(req, timeout=25) as resp, open(raw_tmp, "wb") as out_f:
-                while True:
-                    chunk = resp.read(262144)
-                    if not chunk:
-                        break
-                    downloaded += len(chunk)
-                    if downloaded > max_preview_bytes:
-                        raise RuntimeError("Preview stream exceeds size guard")
-                    out_f.write(chunk)
-        except Exception:
-            raw_tmp.unlink(missing_ok=True)
+    raw_candidates = [
+        str(report.get("bestDownloadUrl") or ""),
+        str(report.get("previewUrl") or ""),
+        str(report.get("wmUrl") or ""),
+    ]
+    candidates: List[str] = []
+    for c in raw_candidates:
+        if c.startswith("https://") and c not in candidates:
+            candidates.append(c)
 
-        if raw_tmp.is_file() and raw_tmp.stat().st_size > 10_000:
-            codec_hint = str((report.get("quality") or {}).get("codec") or "")
+    codec_hint = str((report.get("quality") or {}).get("codec") or "")
+    for idx, stream_url in enumerate(candidates):
+        raw_tmp = cache_dir / f"preview_{h}_{idx}.raw.mp4"
+        raw_tmp.unlink(missing_ok=True)
+        if download_cdn_stream_fast(stream_url, raw_tmp, max_preview_bytes):
             if normalize_preview_mp4(ffmpeg_bin, ffprobe_bin, raw_tmp, dest, codec_hint=codec_hint):
                 raw_tmp.unlink(missing_ok=True)
                 return str(dest)
         raw_tmp.unlink(missing_ok=True)
 
-    # Generic fallback via yt-dlp (supports AVC, Instagram VP9 DASH, progressive streams, etc.)
-    cmd = [
-        ytdlp_bin,
-        "--no-playlist",
-        "--no-warnings",
-        "--no-check-certificates",
-        "-f",
-        "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
-        "--merge-output-format",
-        "mp4",
-        "--ffmpeg-location",
-        str(Path(ffmpeg_bin).parent),
-        "-o",
-        str(tmp_dest),
-    ]
-    if node_bin and os.path.isfile(node_bin):
-        cmd.extend(["--js-runtimes", f"node:{node_bin}"])
-    else:
-        cmd.extend(["--js-runtimes", "node"])
-    if cookie_browser and cookie_browser != "none":
-        cmd.extend(["--cookies-from-browser", cookie_browser])
-    cmd.extend(["--", url])
-    res = run_capture(cmd, timeout=120)
-    if res.returncode == 0 and tmp_dest.is_file() and tmp_dest.stat().st_size > 10_000:
-        if normalize_preview_mp4(ffmpeg_bin, ffprobe_bin, tmp_dest, dest):
-            tmp_dest.unlink(missing_ok=True)
-            return str(dest)
-        os.replace(tmp_dest, dest)
-        return str(dest)
-    tmp_dest.unlink(missing_ok=True)
     return ""
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Requiem Analyzer Worker")
+    p = argparse.ArgumentParser(description="Requiem TikTok Analyzer Worker")
     p.add_argument("--url", required=True)
     p.add_argument("--stats-only", action="store_true")
     p.add_argument("--cache-only", action="store_true")
     p.add_argument("--preview-url", default="")
     p.add_argument("--best-url", default="")
+    p.add_argument("--wm-url", default="")
     p.add_argument("--codec", default="")
-    p.add_argument("--cookie-browser", default="")
     p.add_argument("--cache-dir", default="")
     p.add_argument("--cached-video", default="")
     p.add_argument("--ffmpeg-bin", default="ffmpeg")
     p.add_argument("--ffprobe-bin", default="ffprobe")
-    p.add_argument("--ytdlp-bin", default="yt-dlp")
-    p.add_argument("--node-bin", default="")
     return p.parse_args()
 
 
@@ -1035,18 +693,18 @@ def main() -> int:
             pass
 
     args = parse_args()
-    url = args.url.strip()
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc or url.startswith("-"):
-        print("ERROR: Invalid URL scheme (only http/https supported).", file=sys.stderr)
+    try:
+        url = validate_tiktok_url(args.url)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    platform = detect_platform(url)
 
     try:
         if args.cache_only:
             stub_report = {
                 "previewUrl": args.preview_url,
                 "bestDownloadUrl": args.best_url,
+                "wmUrl": args.wm_url,
                 "quality": {"codec": args.codec},
             }
             cached_path = cache_playable_preview(
@@ -1055,9 +713,6 @@ def main() -> int:
                 cache_dir=Path(args.cache_dir),
                 ffmpeg_bin=args.ffmpeg_bin,
                 ffprobe_bin=args.ffprobe_bin,
-                ytdlp_bin=args.ytdlp_bin,
-                node_bin=args.node_bin,
-                cookie_browser=args.cookie_browser,
             )
             tags = inspect_mp4_shore_signature("", cached_path) if cached_path else []
             cached_dur = 0.0
@@ -1075,24 +730,13 @@ def main() -> int:
             return 0
 
         if not args.stats_only:
-            emit_progress(15, "Fetching post telemetry", f"Inspecting {platform} metadata & stats...")
-        if platform == "tiktok":
-            report = extract_tiktok_report(
-                url=url,
-                ffprobe_bin=args.ffprobe_bin,
-                stats_only=args.stats_only,
-                cached_video_path=args.cached_video or None,
-            )
-        else:
-            report = extract_ytdlp_report(
-                url=url,
-                platform=platform,
-                ytdlp_bin=args.ytdlp_bin,
-                node_bin=args.node_bin,
-                ffprobe_bin=args.ffprobe_bin,
-                cookie_browser=args.cookie_browser,
-                stats_only=args.stats_only,
-            )
+            emit_progress(15, "Fetching post telemetry", "Inspecting TikTok telemetry & FYP signals...")
+        report = extract_tiktok_report(
+            url=url,
+            ffprobe_bin=args.ffprobe_bin,
+            stats_only=args.stats_only,
+            cached_video_path=args.cached_video or None,
+        )
 
         cached_path = args.cached_video or ""
         if not args.stats_only and args.cache_dir:
@@ -1103,9 +747,6 @@ def main() -> int:
                 cache_dir=Path(args.cache_dir),
                 ffmpeg_bin=args.ffmpeg_bin,
                 ffprobe_bin=args.ffprobe_bin,
-                ytdlp_bin=args.ytdlp_bin,
-                node_bin=args.node_bin,
-                cookie_browser=args.cookie_browser,
             )
             if cached_path and not report.get("shoreTags"):
                 tags = inspect_mp4_shore_signature("", cached_path)
