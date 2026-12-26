@@ -530,6 +530,8 @@ fn default_true() -> bool { true }
 pub struct PatcherRequest {
     pub id: String,
     pub input_path: String,
+    #[serde(default)]
+    pub clip_name: String,
     pub mode: String,
     #[serde(default = "default_hdr_strength")]
     pub hdr_strength: String,
@@ -543,6 +545,8 @@ fn default_hdr_strength() -> String { "natural".into() }
 pub struct EncoderRequest {
     pub id: String,
     pub input_path: String,
+    #[serde(default)]
+    pub clip_name: String,
     #[serde(default)]
     pub preset: String,
     pub resolution: String,

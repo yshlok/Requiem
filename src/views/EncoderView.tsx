@@ -57,6 +57,17 @@ function computeTargetDimensions(w: number, h: number, resolution: EncoderResolu
   return [makeEven(w), makeEven(h)];
 }
 
+function basenameNoExt(p: string): string {
+  const seg = p.split(/[\\/]/).pop() || 'clip';
+  const dot = seg.lastIndexOf('.');
+  return dot > 0 ? seg.slice(0, dot) : seg;
+}
+
+function sanitizeClipName(raw: string): string {
+  const cleaned = raw.trim().replace(/[<>:"/\\|?*]/g, '_').replace(/^[. ]+|[. ]+$/g, '');
+  return cleaned || 'clip';
+}
+
 function formatFps(fps: number): string {
   const r = Math.round(fps * 1000) / 1000;
   return Number.isInteger(r) ? `${r}` : `${r}`.replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
@@ -88,6 +99,7 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
       : Math.round((prefs.bitrateMbps || savedResPreset.bitrateKbps / 1000) * 1000);
 
   const [kbpsDraft, setKbpsDraft] = useState<string>(String(savedKbps));
+  const [clipName, setClipName] = useState('');
   const [probe, setProbe] = useState<MediaProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -207,15 +219,25 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
     return ((totalKbps * 1000) / 8 * probe.duration) / (1024 * 1024);
   }, [probe, activeRateMode, parsedKbps]);
 
+  const resolvedStem = useMemo(() => {
+    if (clipName.trim()) return sanitizeClipName(clipName);
+    if (probe) return sanitizeClipName(basenameNoExt(probe.path));
+    return 'clip';
+  }, [clipName, probe]);
+
+  const predictedFilename = `${resolvedStem}.mp4`;
+
   const handleStart = () => {
     if (!probe) return;
     const dims = targetDims ? `${targetDims[0]}×${targetDims[1]}` : activeRes.toUpperCase();
     const rateTxt =
       activeRateMode === 'bitrate' ? `${parsedKbps} kbps` : `RF ${activeCrf}`;
+    const cleanName = clipName.trim() ? sanitizeClipName(clipName) : '';
     onStartEncoder(
       {
         id: `enc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         inputPath: probe.path,
+        clipName: cleanName,
         preset: '',
         resolution: activeRes,
         rateMode: activeRateMode,
@@ -224,7 +246,7 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
         bitrateKbps: parsedKbps,
         outputDir: settings.encoderDir,
       },
-      `${probe.fileName} (${dims} · ${rateTxt})`
+      `${cleanName || probe.fileName} (${dims} · ${rateTxt})`
     );
   };
 
@@ -305,6 +327,31 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
                 </div>
               </>
             )}
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingTop: '2px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                <span className="rq-card-title" style={{ marginBottom: 0 }}>CLIP</span>
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: '11px',
+                    color: 'var(--ink-secondary)',
+                    maxWidth: '280px',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                  title={predictedFilename}
+                >
+                  {predictedFilename}
+                </span>
+              </div>
+              <input
+                className="rq-input mono"
+                value={clipName}
+                onChange={(e) => setClipName(e.target.value)}
+              />
+            </div>
           </section>
 
           <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>

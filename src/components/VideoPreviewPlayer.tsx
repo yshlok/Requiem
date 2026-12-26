@@ -203,6 +203,7 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
             <img
               src={posterUrl}
               alt="Preview"
+              referrerPolicy="no-referrer"
               style={{ width: '100%', height: '100%', objectFit: 'contain', opacity: 0.72 }}
             />
             {statusNote && (

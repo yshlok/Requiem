@@ -431,6 +431,7 @@ export interface SvfiRequest {
 export interface PatcherRequest {
   id: string;
   inputPath: string;
+  clipName?: string;
   mode: PatcherMode;
   hdrStrength: PatcherHdrStrength;
   outputDir?: string;
@@ -439,6 +440,7 @@ export interface PatcherRequest {
 export interface EncoderRequest {
   id: string;
   inputPath: string;
+  clipName?: string;
   preset: EncoderPreset;
   resolution: EncoderResolution;
   rateMode: EncoderRateMode;

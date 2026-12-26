@@ -44,6 +44,17 @@ const HDR_STRENGTHS: Array<{ value: PatcherHdrStrength; label: string }> = [
   { value: 'vivid', label: 'Vivid (1000 nits)' },
 ];
 
+function basenameNoExt(p: string): string {
+  const seg = p.split(/[\\/]/).pop() || 'clip';
+  const dot = seg.lastIndexOf('.');
+  return dot > 0 ? seg.slice(0, dot) : seg;
+}
+
+function sanitizeClipName(raw: string): string {
+  const cleaned = raw.trim().replace(/[<>:"/\\|?*]/g, '_').replace(/^[. ]+|[. ]+$/g, '');
+  return cleaned || 'clip';
+}
+
 function formatFps(fps: number): string {
   const r = Math.round(fps * 1000) / 1000;
   return Number.isInteger(r) ? `${r}` : `${r}`.replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
@@ -68,6 +79,7 @@ export const PatcherView: React.FC<PatcherViewProps> = ({
   const [probe, setProbe] = useState<MediaProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [clipName, setClipName] = useState('');
 
   const patchPrefs = (patch: Partial<PatcherPreferences>) => {
     onUpdateSettings({
@@ -147,18 +159,28 @@ export const PatcherView: React.FC<PatcherViewProps> = ({
     return null;
   }, [probe, activeMode]);
 
+  const resolvedStem = React.useMemo(() => {
+    if (clipName.trim()) return sanitizeClipName(clipName);
+    if (probe) return sanitizeClipName(basenameNoExt(probe.path));
+    return 'clip';
+  }, [clipName, probe]);
+
+  const predictedFilename = `${resolvedStem}.mp4`;
+
   const handleStart = () => {
     if (!probe) return;
     const modeLabel = activeMode === 'hdr' ? `HDR ${activeStrength}` : 'No Compression';
+    const cleanName = clipName.trim() ? sanitizeClipName(clipName) : '';
     onStartPatcher(
       {
         id: `patch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         inputPath: probe.path,
+        clipName: cleanName,
         mode: activeMode,
         hdrStrength: activeStrength,
         outputDir: settings.patcherDir,
       },
-      `${probe.fileName} (${modeLabel})`
+      `${cleanName || probe.fileName} (${modeLabel})`
     );
   };
 
@@ -239,6 +261,31 @@ export const PatcherView: React.FC<PatcherViewProps> = ({
                 </div>
               </>
             )}
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingTop: '2px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                <span className="rq-card-title" style={{ marginBottom: 0 }}>CLIP</span>
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: '11px',
+                    color: 'var(--ink-secondary)',
+                    maxWidth: '280px',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                  title={predictedFilename}
+                >
+                  {predictedFilename}
+                </span>
+              </div>
+              <input
+                className="rq-input mono"
+                value={clipName}
+                onChange={(e) => setClipName(e.target.value)}
+              />
+            </div>
           </section>
 
           {/* Separate Container Below Preview: Output Folder & Start CTA */}

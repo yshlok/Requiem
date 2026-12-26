@@ -475,6 +475,112 @@ def extract_tiktok_report(
     }
 
 
+def parse_abbreviated_count(raw: str) -> Optional[int]:
+    s = raw.strip().replace(",", "").upper()
+    m = re.match(r"^([\d.]+)\s*([KMB])?$", s)
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return None
+    mult = {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000}.get(m.group(2) or "", 1)
+    n = int(round(val * mult))
+    return n if n >= 0 else None
+
+
+def _unescape_json_str(raw: str) -> str:
+    try:
+        return str(json.loads(f'"{raw}"'))
+    except Exception:
+        return raw.replace(r"\/", "/")
+
+
+def fetch_instagram_post_extras(url: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            txt = resp.read().decode("utf-8", "replace")
+
+        pic_m = re.search(r'"profile_pic_url":"((?:[^"\\]|\\.)+)"', txt)
+        if pic_m:
+            out["authorAvatar"] = _unescape_json_str(pic_m.group(1))
+
+        # Song / original sound extraction from embedded GraphQL clips_metadata
+        music_m = re.search(
+            r'"music_asset_info":\{[^}]*"title":"((?:[^"\\]|\\.)+)"[^}]*"display_artist":"((?:[^"\\]|\\.)*)"',
+            txt,
+        )
+        if not music_m:
+            music_m = re.search(
+                r'"music_asset_info":\{[^}]*"display_artist":"((?:[^"\\]|\\.)*)"[^}]*"title":"((?:[^"\\]|\\.)+)"',
+                txt,
+            )
+            if music_m:
+                artist = _unescape_json_str(music_m.group(1)).strip()
+                track = _unescape_json_str(music_m.group(2)).strip()
+                out["musicTitle"] = f"{track} · {artist}" if artist and track else (track or artist)
+        else:
+            track = _unescape_json_str(music_m.group(1)).strip()
+            artist = _unescape_json_str(music_m.group(2)).strip()
+            out["musicTitle"] = f"{track} · {artist}" if artist and track else (track or artist)
+
+        if not out.get("musicTitle"):
+            orig_m = re.search(r'"original_audio_title":"((?:[^"\\]|\\.)+)"', txt)
+            if orig_m:
+                out["musicTitle"] = _unescape_json_str(orig_m.group(1)).strip()
+
+        loc_m = re.search(r'"location":\{[^}]*"(?:name|city|short_name)":"((?:[^"\\]|\\.)+)"', txt)
+        if loc_m:
+            out["region"] = _unescape_json_str(loc_m.group(1)).strip()
+
+        for vkey in ("play_count", "video_view_count", "fb_play_count"):
+            vm = re.search(rf'"{vkey}":(\d+)', txt)
+            if vm:
+                out["views"] = safe_int(vm.group(1))
+                break
+    except Exception:
+        pass
+    return out
+
+
+def fetch_instagram_profile_meta(handle: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    clean = handle.strip().lstrip("@")
+    if not clean or clean.isdigit():
+        return out
+    try:
+        req = urllib.request.Request(
+            f"https://www.instagram.com/{urllib.parse.quote(clean)}/",
+            headers={
+                "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            txt = resp.read().decode("utf-8", "replace")
+        fol_m = re.search(r'([\d.,]+[KMB]?)\s+Followers', txt, re.I)
+        if fol_m:
+            out["authorFollowers"] = parse_abbreviated_count(fol_m.group(1))
+        img_m = re.search(
+            r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+            txt,
+            re.I,
+        )
+        if img_m:
+            out["authorAvatar"] = img_m.group(1).replace("&amp;", "&")
+    except Exception:
+        pass
+    return out
+
+
 def extract_ytdlp_report(
     url: str,
     platform: str,
@@ -516,10 +622,10 @@ def extract_ytdlp_report(
             parent_meta = {k: v for k, v in j.items() if k != "entries" and v is not None}
             j = {**parent_meta, **chosen}
 
-    views = safe_int(j.get("view_count"))
+    views = safe_int(j.get("view_count") or j.get("play_count") or j.get("video_view_count"))
     likes = safe_int(j.get("like_count"))
     comments = safe_int(j.get("comment_count"))
-    shares = safe_int(j.get("repost_count"))
+    shares = safe_int(j.get("repost_count") or j.get("reshare_count"))
 
     avail = str(j.get("availability") or "public")
     age_limit = safe_int(j.get("age_limit")) or 0
@@ -593,61 +699,6 @@ def extract_ytdlp_report(
         )
         preview_url = str(cand_list[0].get("url") or "")
 
-    # Enrich missing duration/FPS/byte size/HDR signal on top CDN stream via ffprobe
-    if not stats_only and not is_image_only and ffprobe_bin and (fps <= 0.0 or duration <= 0.0 or size_bytes <= 0):
-        probe_target = str(best_f.get("url") or preview_url or "")
-        if probe_target.startswith("https://"):
-            pinfo = probe_stream_with_ffprobe(ffprobe_bin, probe_target, referer=platform_referer(url))
-            if pinfo:
-                width = width or pinfo.get("width")
-                height = height or pinfo.get("height")
-                fps = fps if fps > 0.0 else (pinfo.get("fps") or 0.0)
-                if not codec or codec == "none":
-                    codec = str(pinfo.get("codec") or "")
-                bitrate_bps = bitrate_bps or (pinfo.get("bitrateBps") or 0)
-                size_bytes = size_bytes or (pinfo.get("bytes") or 0)
-                duration = duration if duration > 0.0 else (pinfo.get("duration") or 0.0)
-                if pinfo.get("hdrSignal"):
-                    dyn_range = str(pinfo["hdrSignal"])
-
-    streams: List[Dict[str, Any]] = []
-    if not stats_only:
-        seen_keys = set()
-        for idx, f in enumerate(vid_fmts[:16]):
-            fw = safe_int(f.get("width")) or 0
-            fh = safe_int(f.get("height")) or 0
-            ffps = safe_float(f.get("fps")) or 0.0
-            fc = str(f.get("vcodec") or "").split(".")[0]
-            k = (fw, fh, ffps, fc)
-            if k in seen_keys:
-                continue
-            seen_keys.add(k)
-            f_kbps = safe_float(f.get("vbr") or f.get("tbr")) or 0.0
-            f_bytes = safe_int(f.get("filesize") or f.get("filesize_approx")) or 0
-            if idx == 0:
-                if fw == (width or 0) and fh == (height or 0):
-                    if ffps <= 0.0 and fps > 0.0:
-                        ffps = fps
-                    if f_bytes <= 0 and size_bytes > 0:
-                        f_bytes = size_bytes
-            streams.append({
-                "label": str(f.get("format_note") or f.get("format_id") or "stream"),
-                "width": fw,
-                "height": fh,
-                "fps": ffps,
-                "bitrateBps": int(f_kbps * 1000) or (bitrate_bps if idx == 0 else 0),
-                "codec": fc or (codec.split(".")[0] if idx == 0 else ""),
-                "bytes": f_bytes,
-                "url": "",
-            })
-
-    upload_ts = safe_int(j.get("timestamp"))
-    if upload_ts is None and isinstance(j.get("upload_date"), str) and len(j["upload_date"]) == 8:
-        try:
-            upload_ts = int(time.mktime(time.strptime(j["upload_date"], "%Y%m%d")))
-        except Exception:
-            upload_ts = None
-
     raw_title = str(j.get("title") or "").strip()
     raw_desc = str(j.get("description") or "").strip()
     if platform == "instagram":
@@ -662,6 +713,100 @@ def extract_ytdlp_report(
         author_name = str(j.get("channel") or j.get("uploader") or "")
         display_title = raw_title or raw_desc or url
 
+    author_avatar = ""
+    author_followers = safe_int(j.get("channel_follower_count"))
+    region_val = ""
+    music_title = str(j.get("track") or "")
+
+    # Enrich missing duration/FPS/byte size/HDR signal + Instagram creator/music telemetry in parallel
+    ig_post_fut = None
+    ig_prof_fut = None
+    probe_fut = None
+    probe_target = str(best_f.get("url") or preview_url or "")
+    need_probe = (
+        not stats_only
+        and not is_image_only
+        and bool(ffprobe_bin)
+        and (fps <= 0.0 or duration <= 0.0 or size_bytes <= 0)
+        and probe_target.startswith("https://")
+    )
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        if need_probe:
+            probe_fut = pool.submit(probe_stream_with_ffprobe, ffprobe_bin, probe_target, platform_referer(url))
+        if platform == "instagram":
+            ig_post_fut = pool.submit(fetch_instagram_post_extras, url)
+            if not stats_only:
+                ig_prof_fut = pool.submit(fetch_instagram_profile_meta, author_handle)
+        if probe_fut:
+            pinfo = probe_fut.result()
+            if pinfo:
+                width = width or pinfo.get("width")
+                height = height or pinfo.get("height")
+                fps = fps if fps > 0.0 else (pinfo.get("fps") or 0.0)
+                if not codec or codec == "none":
+                    codec = str(pinfo.get("codec") or "")
+                bitrate_bps = bitrate_bps or (pinfo.get("bitrateBps") or 0)
+                size_bytes = size_bytes or (pinfo.get("bytes") or 0)
+                duration = duration if duration > 0.0 else (pinfo.get("duration") or 0.0)
+                if pinfo.get("hdrSignal"):
+                    dyn_range = str(pinfo["hdrSignal"])
+        if ig_post_fut:
+            ig_extra = ig_post_fut.result()
+            author_avatar = ig_extra.get("authorAvatar") or author_avatar
+            music_title = ig_extra.get("musicTitle") or music_title
+            region_val = ig_extra.get("region") or region_val
+            if views is None and ig_extra.get("views") is not None:
+                views = ig_extra["views"]
+        if ig_prof_fut:
+            prof_extra = ig_prof_fut.result()
+            if author_followers is None and prof_extra.get("authorFollowers") is not None:
+                author_followers = prof_extra["authorFollowers"]
+            if not author_avatar and prof_extra.get("authorAvatar"):
+                author_avatar = prof_extra["authorAvatar"]
+
+    if size_bytes == 0 and bitrate_bps > 0 and duration > 0:
+        size_bytes = int((bitrate_bps / 8.0) * duration)
+
+    streams: List[Dict[str, Any]] = []
+    if not stats_only:
+        seen_keys = set()
+        for idx, f in enumerate(vid_fmts[:16]):
+            fw = safe_int(f.get("width")) or 0
+            fh = safe_int(f.get("height")) or 0
+            ffps = safe_float(f.get("fps")) or 0.0
+            fc = str(f.get("vcodec") or "").split(".")[0]
+            k = (fw, fh, ffps, fc)
+            if k in seen_keys:
+                continue
+            seen_keys.add(k)
+            f_kbps = safe_float(f.get("vbr") or f.get("tbr")) or 0.0
+            f_bps = int(f_kbps * 1000) or (bitrate_bps if idx == 0 else 0)
+            f_bytes = safe_int(f.get("filesize") or f.get("filesize_approx")) or 0
+            if idx == 0 and fw == (width or 0) and fh == (height or 0):
+                if ffps <= 0.0 and fps > 0.0:
+                    ffps = fps
+                if f_bytes <= 0 and size_bytes > 0:
+                    f_bytes = size_bytes
+            if f_bytes <= 0 and f_bps > 0 and duration > 0:
+                f_bytes = int((f_bps / 8.0) * duration)
+            streams.append({
+                "label": str(f.get("format_note") or f.get("format_id") or "stream"),
+                "width": fw,
+                "height": fh,
+                "fps": ffps,
+                "bitrateBps": f_bps,
+                "codec": fc or (codec.split(".")[0] if idx == 0 else ""),
+                "bytes": f_bytes,
+                "url": "",
+            })
+
+    upload_ts = safe_int(j.get("timestamp"))
+    if upload_ts is None and isinstance(j.get("upload_date"), str) and len(j["upload_date"]) == 8:
+        try:
+            upload_ts = int(time.mktime(time.strptime(j["upload_date"], "%Y%m%d")))
+        except Exception:
+            upload_ts = None
+
     return {
         "platform": platform,
         "url": url,
@@ -669,9 +814,9 @@ def extract_ytdlp_report(
         "title": display_title,
         "authorHandle": author_handle,
         "authorName": author_name,
-        "authorAvatar": "",
-        "authorFollowers": safe_int(j.get("channel_follower_count")),
-        "region": "",
+        "authorAvatar": author_avatar,
+        "authorFollowers": author_followers,
+        "region": region_val,
         "createdTime": upload_ts,
         "duration": duration,
         "sourceLabel": str(j.get("extractor_key") or platform).title(),
@@ -700,7 +845,7 @@ def extract_ytdlp_report(
             "hdrSignal": dyn_range,
             "vqScore": None,
         },
-        "musicTitle": str(j.get("track") or ""),
+        "musicTitle": music_title,
         "thumbnail": str(j.get("thumbnail") or ""),
         "bestDownloadUrl": "",
         "previewUrl": preview_url,

@@ -32,6 +32,37 @@ fn make_event(
     }
 }
 
+fn sanitize_clip_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned
+        .trim_matches(|c: char| c == '.' || c == ' ')
+        .to_string();
+    if trimmed.is_empty() {
+        "video".into()
+    } else {
+        trimmed
+    }
+}
+
+fn resolve_patcher_stem(clip_name: &str, input_path: &str) -> String {
+    if !clip_name.trim().is_empty() {
+        return sanitize_clip_name(clip_name);
+    }
+    let raw_stem = Path::new(input_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video");
+    sanitize_clip_name(raw_stem)
+}
+
 fn unique_mp4_path(out_dir: &Path, stem: &str) -> PathBuf {
     let first = out_dir.join(format!("{stem}.mp4"));
     if !first.exists() {
@@ -140,22 +171,8 @@ where
     let out_dir = PathBuf::from(&out_dir_str);
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
 
-    let in_path = Path::new(&req.input_path);
-    let raw_stem = in_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("video")
-        .trim();
-    let suffix = if req.mode == "hdr" {
-        if req.hdr_strength == "vivid" {
-            "-HDR-Vivid"
-        } else {
-            "-HDR"
-        }
-    } else {
-        "-Patched"
-    };
-    let output_target = unique_mp4_path(&out_dir, &format!("{raw_stem}{suffix}"));
+    let stem = resolve_patcher_stem(&req.clip_name, &req.input_path);
+    let output_target = unique_mp4_path(&out_dir, &stem);
     let out_str = output_target.to_string_lossy().to_string();
 
     emit(make_event(
@@ -296,4 +313,16 @@ pub async fn cancel_patcher_job(id: &str) -> bool {
         kill_process_tree(pid).await;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patcher_output_stem_uses_plain_custom_name_or_source_stem() {
+        assert_eq!(resolve_patcher_stem("s3_clean", "C:\\clips\\raw.mp4"), "s3_clean");
+        assert_eq!(resolve_patcher_stem("", "C:\\clips\\my clip.mov"), "my clip");
+        assert_eq!(resolve_patcher_stem("a:b/c*?", "C:\\clips\\raw.mp4"), "a_b_c__");
+    }
 }

@@ -49,6 +49,37 @@ pub fn compute_target_dimensions(src_w: u32, src_h: u32, resolution: &str) -> (u
     (make_even(w), make_even(h))
 }
 
+fn sanitize_clip_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned
+        .trim_matches(|c: char| c == '.' || c == ' ')
+        .to_string();
+    if trimmed.is_empty() {
+        "video".into()
+    } else {
+        trimmed
+    }
+}
+
+fn resolve_encoder_stem(clip_name: &str, input_path: &str) -> String {
+    if !clip_name.trim().is_empty() {
+        return sanitize_clip_name(clip_name);
+    }
+    let raw_stem = Path::new(input_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video");
+    sanitize_clip_name(raw_stem)
+}
+
 fn unique_mp4_path(out_dir: &Path, stem: &str) -> PathBuf {
     let first = out_dir.join(format!("{stem}.mp4"));
     if !first.exists() {
@@ -243,12 +274,8 @@ where
     let out_dir = PathBuf::from(&out_dir_str);
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
 
-    let raw_stem = Path::new(&req.input_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("video")
-        .trim();
-    let out_path = unique_mp4_path(&out_dir, &format!("{raw_stem}-{out_w}x{out_h}"));
+    let stem = resolve_encoder_stem(&req.clip_name, &req.input_path);
+    let out_path = unique_mp4_path(&out_dir, &stem);
     let out_str = out_path.to_string_lossy().to_string();
 
     let needs_scale = out_w != src_w || out_h != src_h;
@@ -503,5 +530,12 @@ mod tests {
         assert_eq!(55_u32.clamp(0, 40), 40);
         assert_eq!(9000_u32.clamp(250, 300_000), 9000);
         assert_eq!(100_u32.clamp(250, 300_000), 250);
+    }
+
+    #[test]
+    fn encoder_output_stem_uses_plain_custom_name_or_source_stem() {
+        assert_eq!(resolve_encoder_stem("final_ig", "C:\\clips\\raw.mp4"), "final_ig");
+        assert_eq!(resolve_encoder_stem("  ", "C:\\clips\\raw_edit.mov"), "raw_edit");
+        assert_eq!(resolve_encoder_stem("bad|name?", "C:\\clips\\raw.mp4"), "bad_name_");
     }
 }

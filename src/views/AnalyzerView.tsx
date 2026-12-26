@@ -517,6 +517,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                   <img
                     src={report.authorAvatar}
                     alt={report.authorHandle || report.authorName}
+                    referrerPolicy="no-referrer"
                     onError={(e) => {
                       e.currentTarget.style.display = 'none';
                     }}

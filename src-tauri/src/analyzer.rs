@@ -275,12 +275,19 @@ pub async fn refresh_cached_stats(cookie_browser: String) -> Result<AnalyzerCach
             "statistics",
             "shadowban",
             "authorFollowers",
+            "authorAvatar",
+            "musicTitle",
             "region",
             "bestDownloadUrl",
             "fetchedAt",
         ] {
             if let Some(val) = fresh.get(key) {
-                if !val.is_null() {
+                let keep = match val {
+                    Value::Null => false,
+                    Value::String(s) => !s.is_empty(),
+                    _ => true,
+                };
+                if keep {
                     obj.insert(key.to_string(), val.clone());
                 }
             }
