@@ -290,6 +290,13 @@ where
         return;
     }
 
+    emit(JobEvent {
+        progress: Some(3.0),
+        stage: Some("Connecting".into()),
+        log_line: Some(format!("Starting download for {}", req.url.trim())),
+        ..dl_event(&req.id, "running")
+    });
+
     let bins = resolve_binaries().await;
     let Some(yt_dlp) = bins.yt_dlp else {
         emit(JobEvent {
@@ -314,11 +321,14 @@ where
         "--newline".into(),
         "--no-colors".into(),
         "--no-check-certificates".into(),
+        "--no-check-formats".into(),
         "--no-playlist".into(),
         "--concurrent-fragments".into(),
-        "8".into(),
+        "12".into(),
         "--http-chunk-size".into(),
         "10M".into(),
+        "--buffer-size".into(),
+        "16K".into(),
         "--retries".into(),
         "3".into(),
         "--fragment-retries".into(),
@@ -327,7 +337,7 @@ where
         "--restrict-filenames".into(),
         "--embed-metadata".into(),
         "--progress-template".into(),
-        "download:[RQ_PROG]%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s|%(progress.speed)s|%(progress.eta)s".into(),
+        "download:[RQ_PROG]%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s|%(progress.speed)s|%(progress.eta)s".into(),
         "--print".into(),
         "before_dl:[RQ_META]%(.{extractor_key,extractor,thumbnail,title})j".into(),
         "--print".into(),
@@ -450,9 +460,10 @@ where
 
     args.push(req.url.trim().to_string());
 
+    let _ = has_dual_streams;
     emit(JobEvent {
-        progress: Some(1.0),
-        stage: Some("Connecting to source".into()),
+        progress: Some(5.0),
+        stage: Some("Extracting stream info".into()),
         output_dir: Some(out_dir.clone()),
         log_line: Some(format!("$ yt-dlp {}", req.url.trim())),
         ..dl_event(&req.id, "running")
@@ -462,6 +473,7 @@ where
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.args(&args);
     cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.env("PYTHONUNBUFFERED", "1");
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
@@ -512,7 +524,8 @@ where
     let mut resolved_extractor: Option<String> = None;
     let mut last_error_line = String::new();
     let mut stream_count: u32 = 0;
-    let mut max_progress: f64 = 1.0;
+    let mut expected_streams: u32 = if has_dual_streams { 2 } else { 1 };
+    let mut max_progress: f64 = 5.0;
 
     while let Some((raw, is_err)) = rx.recv().await {
         let line = raw.trim().to_string();
@@ -530,7 +543,10 @@ where
             if meta_ext.is_some() {
                 resolved_extractor = meta_ext.clone();
             }
+            max_progress = max_progress.max(12.0);
             emit(JobEvent {
+                progress: Some(max_progress),
+                stage: Some("Starting download".into()),
                 title: meta_title,
                 thumbnail: meta_thumb,
                 extractor: meta_ext,
@@ -539,15 +555,26 @@ where
             continue;
         }
 
+        if line.contains("Downloading 1 format(s):") {
+            expected_streams = 1;
+        } else if line.contains("Downloading 2 format(s):") {
+            expected_streams = 2;
+        }
+
         if let Some(rest) = line.strip_prefix("[RQ_PROG]") {
             let parts: Vec<&str> = rest.split('|').collect();
-            let downloaded = parts.first().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            let total = parts.get(1).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            let total_est = parts.get(2).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            let frag_idx = parts.get(3).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            let frag_cnt = parts.get(4).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            let speed_bps = parts.get(5).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            let eta_sec = parts.get(6).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let pct_str = parts
+                .first()
+                .map(|s| s.trim().trim_end_matches('%').trim())
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|v| (v / 100.0).clamp(0.0, 1.0));
+            let downloaded = parts.get(1).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let total = parts.get(2).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let total_est = parts.get(3).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let frag_idx = parts.get(4).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let frag_cnt = parts.get(5).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let speed_bps = parts.get(6).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let eta_sec = parts.get(7).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
 
             let denom = if total > 0.0 {
                 total
@@ -557,23 +584,25 @@ where
                 0.0
             };
 
-            let ratio = if denom > 0.0 {
+            let ratio = if let Some(p) = pct_str {
+                p
+            } else if denom > 0.0 {
                 (downloaded / denom).clamp(0.0, 1.0)
             } else if frag_cnt > 0.0 {
                 (frag_idx / frag_cnt).clamp(0.0, 1.0)
             } else {
-                ((max_progress - 6.0) / 80.0 + 0.03).clamp(0.0, 0.95)
+                ((max_progress - 12.0) / 80.0 + 0.02).clamp(0.0, 0.96)
             };
 
-            let (mapped_pct, stage_label) = if audio_mode || !has_dual_streams {
-                (6.0 + ratio * 86.0, if audio_mode { "Downloading audio" } else { "Downloading video" })
+            let (mapped_pct, stage_label) = if audio_mode || expected_streams <= 1 {
+                (14.0 + ratio * 80.0, if audio_mode { "Downloading audio" } else { "Downloading video" })
             } else if stream_count <= 1 {
-                (6.0 + ratio * 74.0, "Downloading video")
+                (14.0 + ratio * 64.0, "Downloading video")
             } else {
-                (80.0 + ratio * 14.0, "Downloading audio")
+                (78.0 + ratio * 16.0, "Downloading audio")
             };
 
-            max_progress = max_progress.max(mapped_pct).min(99.0);
+            max_progress = max_progress.max(mapped_pct).min(98.5);
             let speed_txt = {
                 let s = format_speed_human(speed_bps);
                 if s.is_empty() { None } else { Some(s) }
@@ -613,10 +642,10 @@ where
 
         if line.starts_with("[download] Destination:") {
             stream_count += 1;
-            let (pct, stg) = if stream_count <= 1 {
-                (6.0, if audio_mode { "Downloading audio" } else { "Downloading video" })
+            let (pct, stg) = if audio_mode || expected_streams <= 1 || stream_count <= 1 {
+                (14.0, if audio_mode { "Downloading audio" } else { "Downloading video" })
             } else {
-                (80.0, "Downloading audio")
+                (78.0, "Downloading audio")
             };
             max_progress = max_progress.max(pct);
             emit(JobEvent {
@@ -635,7 +664,7 @@ where
             max_progress = max_progress.max(95.0);
             emit(JobEvent {
                 progress: Some(max_progress),
-                stage: Some("Encoding & muxing".into()),
+                stage: Some("Muxing".into()),
                 log_line: Some(line),
                 ..dl_event(&req.id, "running")
             });
@@ -643,12 +672,12 @@ where
         }
 
         let mut bump: Option<(f64, &str)> = None;
-        if line.contains("Solving JS challenges") || line.contains("Downloading player") {
-            bump = Some((3.0, "Solving stream cipher"));
-        } else if line.contains("Downloading webpage") || line.contains("API JSON") {
-            bump = Some((2.0, "Fetching stream info"));
+        if line.contains("Downloading webpage") || line.contains("API JSON") {
+            bump = Some((7.0, "Fetching info"));
+        } else if line.contains("Solving JS challenges") || line.contains("Downloading player") {
+            bump = Some((9.0, "Resolving streams"));
         } else if line.contains("Downloading m3u8") || line.starts_with("[info]") {
-            bump = Some((5.0, "Selecting highest quality"));
+            bump = Some((11.0, "Selecting format"));
         }
 
         if is_err || line.starts_with("ERROR:") {

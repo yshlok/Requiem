@@ -285,7 +285,7 @@ export const App: React.FC = () => {
       title: matchedMeta?.title || req.title || reqUrl,
       subtitle: formatDownloadSubtitle(platform, req.quality, req.format),
       status: hasActiveDownload ? 'queued' : 'running',
-      progress: hasActiveDownload ? 0 : 1,
+      progress: hasActiveDownload ? 0 : 2,
       stage: hasActiveDownload ? 'Queued' : 'Connecting',
       thumbnail: matchedMeta?.thumbnail ?? req.thumbnail ?? inferYoutubeThumbFromUrl(reqUrl),
       outputDir: req.outputDir,
@@ -501,6 +501,18 @@ export const App: React.FC = () => {
                   setIncomingVocalFile(p);
                   handleSelectView('vocal-remover');
                 }}
+                onSendToSvfi={(p) => {
+                  setIncomingSvfiFile(p);
+                  handleSelectView('svfi');
+                }}
+                onSendToPatcher={(p) => {
+                  setIncomingPatcherFile(p);
+                  handleSelectView('patcher');
+                }}
+                onSendToEncoder={(p) => {
+                  setIncomingEncoderFile(p);
+                  handleSelectView('encoder');
+                }}
                 onNotify={(msg) => pushToast(msg)}
               />
             )}
@@ -513,9 +525,18 @@ export const App: React.FC = () => {
                 incomingFilePath={incomingSvfiFile}
                 onClearIncomingFile={() => setIncomingSvfiFile(null)}
                 activeJob={svfiJobs.active}
+                latestCompleted={svfiJobs.latest}
                 queuedCount={svfiQueuedCount}
                 onStartSvfi={handleStartSvfi}
                 onCancelSvfi={(id) => void requiemApi.jobs.cancelSvfi(id)}
+                onSendToEncoder={(p) => {
+                  setIncomingEncoderFile(p);
+                  handleSelectView('encoder');
+                }}
+                onSendToPatcher={(p) => {
+                  setIncomingPatcherFile(p);
+                  handleSelectView('patcher');
+                }}
                 onNotify={(msg) => pushToast(msg)}
               />
             )}
@@ -527,6 +548,7 @@ export const App: React.FC = () => {
                 incomingFilePath={incomingPatcherFile}
                 onClearIncomingFile={() => setIncomingPatcherFile(null)}
                 activeJob={patcherJobs.active}
+                latestCompleted={patcherJobs.latest}
                 queuedCount={patcherQueuedCount}
                 onStartPatcher={handleStartPatcher}
                 onCancelPatcher={(id) => void requiemApi.jobs.cancelPatcher(id)}
@@ -541,9 +563,14 @@ export const App: React.FC = () => {
                 incomingFilePath={incomingEncoderFile}
                 onClearIncomingFile={() => setIncomingEncoderFile(null)}
                 activeJob={encoderJobs.active}
+                latestCompleted={encoderJobs.latest}
                 queuedCount={encoderQueuedCount}
                 onStartEncoder={handleStartEncoder}
                 onCancelEncoder={(id) => void requiemApi.jobs.cancelEncoder(id)}
+                onSendToPatcher={(p) => {
+                  setIncomingPatcherFile(p);
+                  handleSelectView('patcher');
+                }}
                 onNotify={(msg) => pushToast(msg)}
               />
             )}

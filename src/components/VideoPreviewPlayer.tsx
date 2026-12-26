@@ -1,15 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
-import {
-  ChevronLeft,
-  ChevronRight,
-  Maximize2,
-  Minimize2,
-  Pause,
-  Play,
-  Volume2,
-  VolumeX,
-} from 'lucide-react';
+import { Play, Volume2, VolumeX } from 'lucide-react';
 import { requiemApi } from '../api/tauri';
 
 interface VideoPreviewPlayerProps {
@@ -17,6 +8,8 @@ interface VideoPreviewPlayerProps {
   fps?: number | null;
   duration?: number;
   codec?: string;
+  posterUrl?: string;
+  statusNote?: string;
 }
 
 function isLikelyWebViewPlayable(filePath: string, codec?: string): boolean {
@@ -28,12 +21,16 @@ function isLikelyWebViewPlayable(filePath: string, codec?: string): boolean {
   return c.includes('H264') || c.includes('AVC') || c.includes('VP8') || c.includes('VP9') || c.includes('AV1');
 }
 
-function formatTimecode(sec: number): string {
-  if (!sec || !Number.isFinite(sec) || sec < 0) return '00:00.00';
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
-  const cs = Math.floor((sec - Math.floor(sec)) * 100);
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+function formatClock(sec: number): string {
+  if (!sec || !Number.isFinite(sec) || sec < 0) return '00:00';
+  const total = Math.floor(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
@@ -41,6 +38,8 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
   fps,
   duration = 0,
   codec,
+  posterUrl,
+  statusNote,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [srcUrl, setSrcUrl] = useState<string>('');
@@ -50,12 +49,13 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
 
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
-  const [zoomFit, setZoomFit] = useState<'contain' | 'cover'>('contain');
   const [currentTime, setCurrentTime] = useState(0);
   const [videoDuration, setVideoDuration] = useState(duration || 0);
+  const [videoDim, setVideoDim] = useState<{ w: number; h: number } | null>(null);
 
   const effectiveFps = fps && fps > 0.1 ? fps : 60;
   const effectiveDur = videoDuration > 0 ? videoDuration : duration;
+  const isVertical = Boolean(videoDim && videoDim.h > videoDim.w);
 
   const buildProxy = async (pathToConvert: string, cancelledRef: { cancelled: boolean }) => {
     setPreparing(true);
@@ -68,7 +68,7 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
       }
     } catch (e) {
       if (!cancelledRef.cancelled) {
-        setPreviewError(typeof e === 'string' ? e : 'Could not prepare preview stream.');
+        setPreviewError(typeof e === 'string' ? e : 'Preview unavailable.');
       }
     } finally {
       if (!cancelledRef.cancelled) {
@@ -82,6 +82,7 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
     setPlaying(false);
     setCurrentTime(0);
     setVideoDuration(duration || 0);
+    setVideoDim(null);
     setPreviewError(null);
 
     if (!filePath) {
@@ -114,16 +115,6 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
     }
   };
 
-  const stepFrame = (dir: -1 | 1) => {
-    const v = videoRef.current;
-    if (!v || !srcUrl) return;
-    if (!v.paused) v.pause();
-    const step = 1 / effectiveFps;
-    const target = Math.max(0, Math.min(effectiveDur || v.duration || 0, v.currentTime + dir * step));
-    v.currentTime = target;
-    setCurrentTime(target);
-  };
-
   const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = Number(e.target.value);
     const v = videoRef.current;
@@ -133,55 +124,110 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
     setCurrentTime(val);
   };
 
-  const totalFrames = effectiveDur > 0 ? Math.max(1, Math.round(effectiveDur * effectiveFps)) : 0;
-  const curFrame = Math.min(totalFrames, Math.max(0, Math.round(currentTime * effectiveFps)));
   const progressRatio = effectiveDur > 0 ? Math.min(1, currentTime / effectiveDur) : 0;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-      <div className="rq-preview-stage" style={{ position: 'relative' }}>
+      <div
+        className="rq-preview-stage"
+        style={{
+          aspectRatio: videoDim ? `${videoDim.w} / ${videoDim.h}` : '16 / 9',
+          maxHeight: isVertical ? '480px' : '380px',
+          minHeight: '190px',
+        }}
+      >
         {srcUrl ? (
-          <video
-            ref={videoRef}
-            key={srcUrl}
-            src={srcUrl}
-            muted={muted}
-            playsInline
-            preload="auto"
-            onClick={togglePlay}
-            onPlay={() => setPlaying(true)}
-            onPause={() => setPlaying(false)}
-            onEnded={() => setPlaying(false)}
-            onLoadedMetadata={(e) => {
-              const d = e.currentTarget.duration;
-              if (Number.isFinite(d) && d > 0) setVideoDuration(d);
-            }}
-            onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-            onError={() => {
-              if (!proxyTried && filePath) {
-                const token = { cancelled: false };
-                void buildProxy(filePath, token);
-              } else {
-                setPreviewError('Preview decode unavailable for this stream.');
-              }
-            }}
-            style={{
-              width: '100%',
-              height: '100%',
-              objectFit: zoomFit,
-              cursor: 'pointer',
-              backgroundColor: '#000000',
-            }}
-          />
+          <>
+            <video
+              ref={videoRef}
+              key={srcUrl}
+              src={srcUrl}
+              muted={muted}
+              playsInline
+              preload="auto"
+              onClick={togglePlay}
+              onPlay={() => setPlaying(true)}
+              onPause={() => setPlaying(false)}
+              onEnded={() => setPlaying(false)}
+              onLoadedMetadata={(e) => {
+                const el = e.currentTarget;
+                if (Number.isFinite(el.duration) && el.duration > 0) {
+                  setVideoDuration(el.duration);
+                }
+                if (el.videoWidth > 0 && el.videoHeight > 0) {
+                  setVideoDim({ w: el.videoWidth, h: el.videoHeight });
+                }
+              }}
+              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+              onError={() => {
+                if (!proxyTried && filePath) {
+                  const token = { cancelled: false };
+                  void buildProxy(filePath, token);
+                } else {
+                  setPreviewError('Preview unavailable.');
+                }
+              }}
+              style={{
+                width: '100%',
+                height: '100%',
+                objectFit: 'contain',
+                cursor: 'pointer',
+                backgroundColor: '#000000',
+              }}
+            />
+            {!playing && (
+              <button
+                type="button"
+                onClick={togglePlay}
+                aria-label="Play video"
+                style={{
+                  position: 'absolute',
+                  width: '44px',
+                  height: '44px',
+                  borderRadius: '9999px',
+                  backgroundColor: 'rgba(0, 0, 0, 0.58)',
+                  color: '#ffffff',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  pointerEvents: 'auto',
+                  transition: 'transform 140ms var(--ease-spring), background-color 140ms ease',
+                }}
+              >
+                <Play size={18} fill="#ffffff" style={{ marginLeft: '2px' }} />
+              </button>
+            )}
+          </>
+        ) : posterUrl ? (
+          <div style={{ width: '100%', height: '100%', position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            <img
+              src={posterUrl}
+              alt="Preview"
+              style={{ width: '100%', height: '100%', objectFit: 'contain', opacity: 0.72 }}
+            />
+            {statusNote && (
+              <span
+                className="mono"
+                style={{
+                  position: 'absolute',
+                  padding: '4px 10px',
+                  borderRadius: '9999px',
+                  backgroundColor: 'rgba(0, 0, 0, 0.72)',
+                  color: 'var(--ink-primary)',
+                  fontSize: '11px',
+                }}
+              >
+                {statusNote}
+              </span>
+            )}
+          </div>
         ) : (
           <div
             style={{
               display: 'flex',
-              flexDirection: 'column',
               alignItems: 'center',
               justifyContent: 'center',
-              gap: '8px',
-              color: 'var(--ink-secondary)',
+              color: 'var(--ink-muted)',
               fontSize: '12px',
             }}
           >
@@ -189,99 +235,24 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
               {previewError
                 ? previewError
                 : preparing
-                  ? 'Preparing playable preview proxy...'
-                  : 'Loading preview...'}
+                  ? 'Preparing preview...'
+                  : statusNote || 'No preview loaded'}
             </span>
-          </div>
-        )}
-
-        {/* Top-Right Subtle Viewport Mode Controls */}
-        {srcUrl && (
-          <div
-            style={{
-              position: 'absolute',
-              top: '8px',
-              right: '8px',
-              display: 'flex',
-              gap: '4px',
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => setZoomFit((z) => (z === 'contain' ? 'cover' : 'contain'))}
-              title={zoomFit === 'contain' ? 'Fill Viewport' : 'Fit Frame'}
-              style={{
-                backgroundColor: 'rgba(0,0,0,0.68)',
-                color: 'var(--ink-primary)',
-                borderRadius: '6px',
-                padding: '4px 7px',
-                fontSize: '10.5px',
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '4px',
-              }}
-              className="mono"
-            >
-              {zoomFit === 'contain' ? <Maximize2 size={11} /> : <Minimize2 size={11} />}
-              <span>{zoomFit === 'contain' ? 'FIT' : 'FILL'}</span>
-            </button>
           </div>
         )}
       </div>
 
-      {/* Advanced Transport & Frame-Step Bar */}
+      {/* Minimal Transport Bar: Scrollbar + Time + Volume Only */}
       <div
         style={{
           display: 'flex',
           alignItems: 'center',
-          gap: '8px',
+          gap: '10px',
           backgroundColor: 'var(--bg-rail)',
           borderRadius: '8px',
           padding: '6px 10px',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '3px', flexShrink: 0 }}>
-          <button
-            type="button"
-            className="rq-btn-ghost"
-            style={{ height: '26px', width: '26px', padding: 0 }}
-            onClick={() => stepFrame(-1)}
-            disabled={!srcUrl}
-            title="Previous frame"
-            aria-label="Previous frame"
-          >
-            <ChevronLeft size={14} />
-          </button>
-          <button
-            type="button"
-            className="rq-btn-ghost"
-            style={{
-              height: '26px',
-              width: '28px',
-              padding: 0,
-              backgroundColor: 'var(--bg-active)',
-              color: 'var(--ink-primary)',
-            }}
-            onClick={togglePlay}
-            disabled={!srcUrl}
-            title={playing ? 'Pause' : 'Play'}
-            aria-label={playing ? 'Pause' : 'Play'}
-          >
-            {playing ? <Pause size={12} /> : <Play size={12} />}
-          </button>
-          <button
-            type="button"
-            className="rq-btn-ghost"
-            style={{ height: '26px', width: '26px', padding: 0 }}
-            onClick={() => stepFrame(1)}
-            disabled={!srcUrl}
-            title="Next frame"
-            aria-label="Next frame"
-          >
-            <ChevronRight size={14} />
-          </button>
-        </div>
-
         <input
           type="range"
           min={0}
@@ -301,14 +272,13 @@ export const VideoPreviewPlayer: React.FC<VideoPreviewPlayerProps> = ({
         <span
           className="mono"
           style={{
-            fontSize: '10.5px',
+            fontSize: '11px',
             color: 'var(--ink-secondary)',
             flexShrink: 0,
             fontVariantNumeric: 'tabular-nums',
           }}
         >
-          {formatTimecode(currentTime)} · F{curFrame}
-          {totalFrames > 0 ? `/${totalFrames}` : ''}
+          {formatClock(currentTime)} / {formatClock(effectiveDur)}
         </span>
 
         <button

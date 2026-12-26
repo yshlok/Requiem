@@ -503,6 +503,11 @@ async fn analyze_media_url_cmd(url: String) -> Result<analyzer::AnalyzerCacheSta
 }
 
 #[tauri::command]
+async fn cache_analyzer_preview_cmd() -> Result<analyzer::AnalyzerCacheState, String> {
+    analyzer::cache_active_preview().await
+}
+
+#[tauri::command]
 async fn refresh_analyzer_stats_cmd() -> Result<analyzer::AnalyzerCacheState, String> {
     analyzer::refresh_cached_stats().await
 }
@@ -609,6 +614,7 @@ pub fn run() {
             cancel_encoder_cmd,
             get_analyzer_cache_cmd,
             analyze_media_url_cmd,
+            cache_analyzer_preview_cmd,
             refresh_analyzer_stats_cmd,
             clear_analyzer_cache_cmd,
             start_analyzer_download_cmd,

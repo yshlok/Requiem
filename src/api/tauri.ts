@@ -112,6 +112,7 @@ export const requiemApi = {
   analyzer: {
     getCache: () => invoke<AnalyzerCacheState | null>('get_analyzer_cache_cmd'),
     analyzeUrl: (url: string) => invoke<AnalyzerCacheState>('analyze_media_url_cmd', { url }),
+    cachePreview: () => invoke<AnalyzerCacheState>('cache_analyzer_preview_cmd'),
     refreshStats: () => invoke<AnalyzerCacheState>('refresh_analyzer_stats_cmd'),
     clearCache: () => invoke<void>('clear_analyzer_cache_cmd'),
     downloadBest: (params: {

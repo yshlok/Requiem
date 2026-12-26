@@ -195,10 +195,8 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
     <div className="rq-main-inner">
       <div className="rq-page-header">
         <div>
-          <h1 className="rq-page-title">AI Vocal Remover</h1>
-          <p className="rq-page-subtitle">
-            Isolate clean vocals and instrumentals · Ephemeral worker unloads at 0 MB when idle
-          </p>
+          <h1 className="rq-page-title">Vocal Remover</h1>
+          <p className="rq-page-subtitle">Separate vocals & instrumentals</p>
         </div>
       </div>
 

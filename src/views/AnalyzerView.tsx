@@ -23,7 +23,6 @@ import {
   ShieldCheck,
   Square,
   Trash2,
-  Video,
   X,
 } from 'lucide-react';
 import { requiemApi } from '../api/tauri';
@@ -53,8 +52,8 @@ interface AnalyzerViewProps {
 
 const STATS_REFRESH_MS = 25_000;
 
-function formatCount(n: number | null | undefined): string {
-  if (n === null || n === undefined || !Number.isFinite(n)) return '—';
+function formatCount(n: number | null | undefined, emptyZero = false): string {
+  if (n === null || n === undefined || !Number.isFinite(n)) return emptyZero ? '0' : '—';
   return new Intl.NumberFormat('en-US').format(Math.round(n));
 }
 
@@ -78,7 +77,7 @@ function formatSizeMb(bytes: number | undefined): string {
 }
 
 function formatResBadge(w?: number | null, h?: number | null, fps?: number): string {
-  if (!w || !h) return fps && fps > 0 ? `${Math.round(fps)} fps` : 'Auto';
+  if (!w || !h) return fps && fps > 0 ? `${Math.round(fps)} fps` : 'NA';
   const shortSide = Math.min(w, h);
   const resTag =
     shortSide >= 2160
@@ -97,7 +96,7 @@ function formatResBadge(w?: number | null, h?: number | null, fps?: number): str
 function countryDisplay(code: string): { flag: string; name: string } {
   const c = code.trim().toUpperCase();
   if (!/^[A-Z]{2}$/.test(c)) {
-    return { flag: '', name: code.trim() || 'Unknown' };
+    return { flag: '', name: code.trim() || '—' };
   }
   const flag = String.fromCodePoint(...[...c].map((ch) => 127397 + ch.charCodeAt(0)));
   try {
@@ -138,8 +137,8 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
 }) => {
   const [urlInput, setUrlInput] = useState('');
   const [cache, setCache] = useState<AnalyzerCacheState | null>(null);
-  const [loadingCache, setLoadingCache] = useState(true);
   const [analyzing, setAnalyzing] = useState(false);
+  const [cachingPreview, setCachingPreview] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState(false);
@@ -148,6 +147,20 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
 
   const mountedRef = useRef(true);
   const refreshingRef = useRef(false);
+
+  const triggerPreviewCache = useCallback(async () => {
+    setCachingPreview(true);
+    try {
+      const withVideo = await requiemApi.analyzer.cachePreview();
+      if (mountedRef.current) {
+        setCache(withVideo);
+      }
+    } catch {
+      // Keep stats card clean even if preview cache fails on restricted stream
+    } finally {
+      if (mountedRef.current) setCachingPreview(false);
+    }
+  }, []);
 
   const runStatsRefresh = useCallback(async (silent = true) => {
     if (refreshingRef.current) return;
@@ -159,12 +172,12 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
         setCache(updated);
         setTickNow(Math.floor(Date.now() / 1000));
         if (!silent) {
-          onNotify('Telemetry & engagement stats updated.');
+          onNotify('Stats updated.');
         }
       }
     } catch (e) {
       if (!silent && mountedRef.current) {
-        onNotify(typeof e === 'string' ? e : 'Could not refresh post telemetry.');
+        onNotify(typeof e === 'string' ? e : 'Could not refresh stats.');
       }
     } finally {
       refreshingRef.current = false;
@@ -172,7 +185,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
     }
   }, [onNotify]);
 
-  // Load persisted cache on mount, immediately refresh live stats, and poll ONLY while tab is mounted
+  // Load persisted cache on mount, immediately sync live stats, and cache preview if missing
   useEffect(() => {
     mountedRef.current = true;
     let intervalId: number | undefined;
@@ -181,17 +194,15 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
     void (async () => {
       try {
         const existing = await requiemApi.analyzer.getCache();
-        if (!mountedRef.current) return;
-        if (existing) {
-          setCache(existing);
-          setUrlInput(existing.url);
-          setLoadingCache(false);
-          void runStatsRefresh(true);
-        } else {
-          setLoadingCache(false);
+        if (!mountedRef.current || !existing) return;
+        setCache(existing);
+        setUrlInput(existing.url);
+        void runStatsRefresh(true);
+        if (!existing.cachedVideoPath) {
+          void triggerPreviewCache();
         }
       } catch {
-        if (mountedRef.current) setLoadingCache(false);
+        // Empty UI stays ready
       }
     })();
 
@@ -215,30 +226,34 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
       if (intervalId !== undefined) window.clearInterval(intervalId);
       if (tickId !== undefined) window.clearInterval(tickId);
     };
-  }, [runStatsRefresh]);
+  }, [runStatsRefresh, triggerPreviewCache]);
 
   const handleAnalyze = async (rawUrl?: string) => {
     const target = (rawUrl ?? urlInput).trim();
     if (!target) {
-      onNotify('Paste a post link first.');
+      onNotify('Paste a link first.');
       return;
     }
     setAnalyzing(true);
     setErrorMsg(null);
     try {
+      // Stage 1: Instant telemetry (~1s)
       const next = await requiemApi.analyzer.analyzeUrl(target);
       if (!mountedRef.current) return;
       setCache(next);
       setUrlInput(next.url);
       setTickNow(Math.floor(Date.now() / 1000));
+      setAnalyzing(false);
+
+      // Stage 2: Cache playable preview asynchronously right after stats appear
+      void triggerPreviewCache();
     } catch (e) {
-      const msg = typeof e === 'string' ? e : 'Failed to analyze post URL.';
+      const msg = typeof e === 'string' ? e : 'Failed to inspect URL.';
       if (mountedRef.current) {
         setErrorMsg(msg);
+        setAnalyzing(false);
       }
       onNotify(msg);
-    } finally {
-      if (mountedRef.current) setAnalyzing(false);
     }
   };
 
@@ -267,9 +282,11 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
     setCache(null);
     setUrlInput('');
     setErrorMsg(null);
+    setCachingPreview(false);
   };
 
   const handleCopyId = async (id: string) => {
+    if (!id) return;
     try {
       await navigator.clipboard.writeText(id);
       setCopiedId(true);
@@ -298,7 +315,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
 
   const engagementRate = useMemo(() => {
     const views = report?.statistics?.views ?? 0;
-    if (!views || views <= 0) return null;
+    if (!views || views <= 0) return report ? '0.00' : '0';
     const likes = report?.statistics?.likes ?? 0;
     const comments = report?.statistics?.comments ?? 0;
     const shares = report?.statistics?.shares ?? 0;
@@ -317,7 +334,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
   );
 
   const updatedAgo = useMemo(() => {
-    if (!cache?.lastUpdated) return '';
+    if (!cache?.lastUpdated) return 'Idle';
     const diff = Math.max(0, tickNow - cache.lastUpdated);
     if (diff < 8) return 'Updated just now';
     if (diff < 60) return `Updated ${diff}s ago`;
@@ -336,13 +353,15 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
     ];
   }, [report]);
 
+  const hasShadowFlag = report?.shadowban?.status === 'flagged';
+
   return (
     <div className="rq-main-inner">
       <div className="rq-page-header" style={{ flexWrap: 'wrap' }}>
         <div>
-          <h1 className="rq-page-title">Post Analyzer</h1>
+          <h1 className="rq-page-title">Analyzer</h1>
           <p className="rq-page-subtitle">
-            Live stats · Shadowban diagnostics · Stream telemetry · Cached post tracking
+            Media statistics, shadowban status & stream info
           </p>
         </div>
 
@@ -353,7 +372,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
               className="rq-btn-ghost"
               disabled={refreshing || analyzing}
               onClick={() => void runStatsRefresh(false)}
-              title="Refresh engagement stats & shadowban flags now"
+              title="Refresh stats now"
             >
               <RefreshCw
                 size={13}
@@ -361,14 +380,14 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                   animation: refreshing ? 'rq-spin 0.9s linear infinite' : undefined,
                 }}
               />
-              <span>{refreshing ? 'Refreshing...' : 'Refresh Stats'}</span>
+              <span>{refreshing ? 'Refreshing...' : 'Refresh'}</span>
             </button>
             <button
               type="button"
               className="rq-btn-ghost"
               disabled={analyzing}
               onClick={() => void handleClear()}
-              title="Clear cached video and tracked post"
+              title="Remove tracked link and clear cache"
             >
               <Trash2 size={13} />
               <span>Remove</span>
@@ -389,7 +408,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
               type="text"
               className="rq-input"
               style={{ paddingLeft: '38px', paddingRight: urlInput ? '36px' : undefined }}
-              placeholder="Paste TikTok, YouTube, Instagram, X, or Reddit post link..."
+              placeholder="Paste video URL..."
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
               onKeyDown={(e) => {
@@ -434,7 +453,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
             onClick={() => void handleAnalyze()}
           >
             <Activity size={15} />
-            <span>{analyzing ? 'Analyzing...' : cache ? 'Replace & Analyze' : 'Analyze'}</span>
+            <span>{analyzing ? 'Analyzing...' : 'Analyze'}</span>
           </button>
         </div>
 
@@ -454,616 +473,584 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
         )}
       </section>
 
-      {loadingCache ? (
-        <section className="rq-card rq-stagger-2" style={{ padding: '36px', textAlign: 'center' }}>
-          <div style={{ fontSize: '13px', color: 'var(--ink-secondary)' }}>Loading cached analysis...</div>
-        </section>
-      ) : !report ? (
-        <section
-          className="rq-card rq-stagger-2"
-          style={{
-            padding: '48px 24px',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            justifyContent: 'center',
-            textAlign: 'center',
-            gap: '10px',
-          }}
-        >
-          <Activity size={28} style={{ color: 'var(--ink-muted)' }} />
-          <div style={{ fontSize: '14.5px', fontWeight: 600, color: 'var(--ink-primary)' }}>
-            Track a Posted Clip
-          </div>
-          <p style={{ fontSize: '12.5px', color: 'var(--ink-secondary)', maxWidth: '460px', lineHeight: 1.55 }}>
-            Paste any TikTok, YouTube, Instagram, X, or Reddit link above. Requiem caches the playable preview
-            on disk so reopening this tab loads the video instantly while refreshing live views, shadowban flags,
-            and stream quality automatically.
-          </p>
-        </section>
-      ) : (
-        <div className="rq-analyzer-grid">
-          {/* Left Column: Cached Playable Video + Highest Quality Download */}
-          <div className="rq-col-stack">
-            <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              <div className="rq-card-title" style={{ marginBottom: 0 }}>
-                <span>Preview</span>
-                <span className="rq-meta-badge">
-                  {cache?.cachedVideoPath ? 'Cached Locally' : 'Stream Cover'}
+      {/* Persistent 2-Column Layout — always rendered with neutral placeholders when empty */}
+      <div className="rq-analyzer-grid">
+        {/* Left Column: Adaptive Playable Preview + Highest Quality Download */}
+        <div className="rq-col-stack">
+          <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div className="rq-card-title" style={{ marginBottom: 0 }}>
+              <span>Preview</span>
+              <span className="rq-meta-badge">
+                {cache?.cachedVideoPath
+                  ? 'Cached'
+                  : cachingPreview
+                    ? 'Caching preview...'
+                    : report
+                      ? 'Remote'
+                      : 'NA'}
+              </span>
+            </div>
+
+            <VideoPreviewPlayer
+              filePath={cache?.cachedVideoPath || ''}
+              fps={report?.quality.fps || null}
+              duration={report?.duration || 0}
+              codec={report?.quality.codec}
+              posterUrl={report?.thumbnail || undefined}
+              statusNote={
+                cachingPreview
+                  ? 'Caching video preview...'
+                  : analyzing
+                    ? 'Fetching post...'
+                    : report
+                      ? undefined
+                      : 'No video loaded'
+              }
+            />
+
+            {/* Creator & Title */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '2px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                {report?.authorAvatar && (
+                  <img
+                    src={report.authorAvatar}
+                    alt={report.authorHandle || report.authorName}
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none';
+                    }}
+                    style={{
+                      width: '32px',
+                      height: '32px',
+                      borderRadius: 'var(--radius-full)',
+                      objectFit: 'cover',
+                      backgroundColor: 'var(--bg-control)',
+                      flexShrink: 0,
+                    }}
+                  />
+                )}
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div
+                    style={{
+                      fontSize: '13.5px',
+                      fontWeight: 600,
+                      color: report ? 'var(--ink-primary)' : 'var(--ink-muted)',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {report
+                      ? report.authorName || (report.authorHandle ? `@${report.authorHandle}` : report.platform)
+                      : 'No creator loaded'}
+                  </div>
+                  <div style={{ fontSize: '11.5px', color: 'var(--ink-secondary)', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <span>
+                      {report?.authorHandle
+                        ? report.authorHandle.startsWith('@')
+                          ? report.authorHandle
+                          : `@${report.authorHandle}`
+                        : '—'}
+                    </span>
+                    {report?.authorFollowers !== null && report?.authorFollowers !== undefined && (
+                      <span className="mono">
+                        {formatCompact(report.authorFollowers) || formatCount(report.authorFollowers)} followers
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <span className="rq-meta-badge" style={{ textTransform: 'capitalize' }}>
+                  {report ? report.platform : 'NA'}
                 </span>
               </div>
 
-              {cache?.cachedVideoPath ? (
-                <VideoPreviewPlayer
-                  filePath={cache.cachedVideoPath}
-                  fps={report.quality.fps || null}
-                  duration={report.duration}
-                  codec={report.quality.codec}
-                />
-              ) : report.thumbnail ? (
+              {report?.title && (
                 <div
                   style={{
-                    width: '100%',
-                    aspectRatio: '16 / 9',
-                    borderRadius: 'var(--radius-control)',
-                    overflow: 'hidden',
-                    backgroundColor: 'var(--bg-void)',
-                  }}
-                >
-                  <img
-                    src={report.thumbnail}
-                    alt={report.title}
-                    style={{ width: '100%', height: '100%', objectFit: 'contain' }}
-                  />
-                </div>
-              ) : (
-                <div
-                  style={{
-                    width: '100%',
-                    aspectRatio: '16 / 9',
-                    borderRadius: 'var(--radius-control)',
-                    backgroundColor: 'var(--bg-rail)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    color: 'var(--ink-muted)',
                     fontSize: '12.5px',
+                    color: 'var(--ink-secondary)',
+                    lineHeight: 1.5,
+                    display: '-webkit-box',
+                    WebkitLineClamp: 3,
+                    WebkitBoxOrient: 'vertical',
+                    overflow: 'hidden',
                   }}
+                  title={report.title}
                 >
-                  <Video size={22} />
+                  {report.title}
                 </div>
               )}
 
-              {/* Creator & Caption */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '2px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                  {report.authorAvatar && (
-                    <img
-                      src={report.authorAvatar}
-                      alt={report.authorHandle || report.authorName}
-                      onError={(e) => {
-                        e.currentTarget.style.display = 'none';
-                      }}
-                      style={{
-                        width: '32px',
-                        height: '32px',
-                        borderRadius: 'var(--radius-full)',
-                        objectFit: 'cover',
-                        backgroundColor: 'var(--bg-control)',
-                        flexShrink: 0,
-                      }}
-                    />
-                  )}
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div
-                      style={{
-                        fontSize: '13.5px',
-                        fontWeight: 600,
-                        color: 'var(--ink-primary)',
-                        whiteSpace: 'nowrap',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                      }}
-                    >
-                      {report.authorName || (report.authorHandle ? `@${report.authorHandle}` : report.platform)}
-                    </div>
-                    <div style={{ fontSize: '11.5px', color: 'var(--ink-secondary)', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                      {report.authorHandle && (
-                        <span>
-                          {report.authorHandle.startsWith('@') ? report.authorHandle : `@${report.authorHandle}`}
-                        </span>
-                      )}
-                      {report.authorFollowers !== null && (
-                        <span className="mono">{formatCompact(report.authorFollowers) || formatCount(report.authorFollowers)} followers</span>
-                      )}
-                    </div>
-                  </div>
-                  <span className="rq-meta-badge" style={{ textTransform: 'capitalize' }}>
-                    {report.platform}
+              {report?.musicTitle && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', color: 'var(--ink-muted)' }}>
+                  <Music size={12} style={{ flexShrink: 0 }} />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {report.musicTitle}
                   </span>
                 </div>
+              )}
+            </div>
+          </section>
 
-                {report.title && (
-                  <div
-                    style={{
-                      fontSize: '12.5px',
-                      color: 'var(--ink-secondary)',
-                      lineHeight: 1.5,
-                      display: '-webkit-box',
-                      WebkitLineClamp: 3,
-                      WebkitBoxOrient: 'vertical',
-                      overflow: 'hidden',
-                    }}
-                    title={report.title}
-                  >
-                    {report.title}
-                  </div>
-                )}
-
-                {report.musicTitle && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', color: 'var(--ink-muted)' }}>
-                    <Music size={12} style={{ flexShrink: 0 }} />
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {report.musicTitle}
-                    </span>
-                  </div>
-                )}
+          {/* Output Folder + Download CTA */}
+          <section className="rq-card rq-stagger-3" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '8px',
+                backgroundColor: 'var(--bg-rail)',
+                borderRadius: 'var(--radius-control)',
+                padding: '8px 10px',
+              }}
+            >
+              <span
+                className="mono"
+                style={{
+                  fontSize: '11.5px',
+                  color: 'var(--ink-secondary)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+                title={settings.videoDownloadDir}
+              >
+                {settings.videoDownloadDir}
+              </span>
+              <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="rq-btn-ghost"
+                  onClick={async () => {
+                    const picked = await requiemApi.fs.pickDirectory(settings.videoDownloadDir);
+                    if (picked) {
+                      onUpdateSettings({ ...settings, videoDownloadDir: picked });
+                    }
+                  }}
+                >
+                  Browse
+                </button>
+                <button
+                  type="button"
+                  className="rq-btn-ghost"
+                  title="Open Folder"
+                  onClick={() => void requiemApi.fs.openFolder(settings.videoDownloadDir)}
+                >
+                  <FolderOpen size={13} />
+                </button>
               </div>
-            </section>
+            </div>
 
-            {/* Output Folder + Download Highest Quality CTA */}
-            <section className="rq-card rq-stagger-3" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            <button
+              type="button"
+              className="rq-btn-cta"
+              disabled={!report || isThisJobDownloading}
+              onClick={handleDownloadBest}
+            >
+              <Download size={15} />
+              <span>
+                {isThisJobDownloading
+                  ? 'Downloading...'
+                  : report
+                    ? `Download Best (${formatResBadge(report.quality.width, report.quality.height, report.quality.fps)})`
+                    : 'Download Best Quality'}
+              </span>
+            </button>
+
+            {isThisJobDownloading && activeDownloadJob && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '4px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+                  <span style={{ fontSize: '12px', color: 'var(--ink-secondary)' }}>
+                    {activeDownloadJob.stage}
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <span className="mono" style={{ fontSize: '12px' }}>
+                      {Math.round(activeDownloadJob.progress)}%
+                    </span>
+                    <button
+                      type="button"
+                      className="rq-btn-ghost"
+                      onClick={() => onCancelDownload(activeDownloadJob.id)}
+                    >
+                      <Square size={12} />
+                      <span>Cancel</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="rq-progress-track is-running">
+                  <div
+                    className="rq-progress-fill"
+                    style={{ transform: `scaleX(${Math.max(0.02, activeDownloadJob.progress / 100)})` }}
+                  />
+                </div>
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* Right Column: Statistics + Information & Shadowban + Quality & Streams */}
+        <div className="rq-col-stack">
+          {/* 1. Statistics */}
+          <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div className="rq-card-title" style={{ marginBottom: 0 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px' }}>
+                <Activity size={13} />
+                <span>Statistics</span>
+              </span>
+              <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-secondary)' }}>
+                {refreshing ? 'Syncing...' : updatedAgo}
+              </span>
+            </div>
+
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+                gap: '8px',
+              }}
+            >
+              {statItems.map((item) => {
+                const compact = formatCompact(item.value);
+                return (
+                  <div
+                    key={item.key}
+                    style={{
+                      backgroundColor: 'var(--bg-rail)',
+                      borderRadius: 'var(--radius-control)',
+                      padding: '10px 12px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '4px',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        fontSize: '11.5px',
+                        color: 'var(--ink-secondary)',
+                      }}
+                    >
+                      <span style={{ color: 'var(--ink-muted)', display: 'flex' }}>{item.icon}</span>
+                      <span>{item.label}</span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'baseline', gap: '6px', flexWrap: 'wrap' }}>
+                      <span
+                        className="mono"
+                        style={{
+                          fontSize: '15px',
+                          fontWeight: 600,
+                          color: report ? 'var(--ink-primary)' : 'var(--ink-muted)',
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
+                        {formatCount(item.value, !report)}
+                      </span>
+                      {compact && (
+                        <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>
+                          {compact}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '8px 12px',
+                borderRadius: 'var(--radius-control)',
+                backgroundColor: 'var(--bg-rail)',
+                fontSize: '12px',
+              }}
+            >
+              <span style={{ color: 'var(--ink-secondary)' }}>Engagement Rate</span>
+              <span
+                className="mono"
+                style={{ fontWeight: 600, color: report ? 'var(--ink-primary)' : 'var(--ink-muted)' }}
+              >
+                {engagementRate}%
+              </span>
+            </div>
+          </section>
+
+          {/* 2. Information & Shadow ban */}
+          <section className="rq-card rq-stagger-3" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            <div className="rq-card-title" style={{ marginBottom: 0 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px' }}>
+                <ShieldCheck size={13} />
+                <span>Information</span>
+              </span>
+              <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-muted)', textTransform: 'uppercase' }}>
+                {report ? report.platform : 'NA'}
+              </span>
+            </div>
+
+            {/* Shadowban Status Box */}
+            <div
+              style={{
+                backgroundColor: hasShadowFlag ? 'var(--bg-active)' : 'var(--bg-rail)',
+                borderRadius: 'var(--radius-control)',
+                padding: '10px 12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '5px',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12.5px', fontWeight: 500 }}>
+                  {hasShadowFlag ? (
+                    <AlertTriangle size={14} style={{ color: 'var(--ink-primary)' }} />
+                  ) : (
+                    <Ghost size={14} style={{ color: 'var(--ink-secondary)' }} />
+                  )}
+                  <span>Shadow ban</span>
+                </span>
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    padding: '2px 8px',
+                    borderRadius: 'var(--radius-pill)',
+                    backgroundColor: hasShadowFlag ? 'var(--bg-cta)' : 'var(--bg-control)',
+                    color: hasShadowFlag
+                      ? 'var(--ink-inverse)'
+                      : report
+                        ? 'var(--ink-primary)'
+                        : 'var(--ink-muted)',
+                  }}
+                >
+                  {report ? report.shadowban.label : 'NA'}
+                </span>
+              </div>
+              {report?.shadowban.detail && (
+                <div style={{ fontSize: '11.5px', color: 'var(--ink-secondary)', lineHeight: 1.45 }}>
+                  {report.shadowban.detail}
+                </div>
+              )}
+            </div>
+
+            {/* Metadata Rows */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
               <div
                 style={{
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
-                  gap: '8px',
-                  backgroundColor: 'var(--bg-rail)',
+                  gap: '10px',
+                  padding: '8px 12px',
                   borderRadius: 'var(--radius-control)',
-                  padding: '8px 10px',
+                  backgroundColor: 'var(--bg-rail)',
                 }}
               >
-                <span
-                  className="mono"
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12px', color: 'var(--ink-secondary)' }}>
+                  <Layers size={13} style={{ color: 'var(--ink-muted)' }} />
+                  <span>ID</span>
+                </span>
+                <button
+                  type="button"
+                  disabled={!report?.id}
+                  onClick={() => report?.id && void handleCopyId(report.id)}
+                  title="Copy ID"
                   style={{
-                    fontSize: '11.5px',
-                    color: 'var(--ink-secondary)',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }}
-                  title={settings.videoDownloadDir}
-                >
-                  {settings.videoDownloadDir}
-                </span>
-                <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    className="rq-btn-ghost"
-                    onClick={async () => {
-                      const picked = await requiemApi.fs.pickDirectory(settings.videoDownloadDir);
-                      if (picked) {
-                        onUpdateSettings({ ...settings, videoDownloadDir: picked });
-                      }
-                    }}
-                  >
-                    Browse
-                  </button>
-                  <button
-                    type="button"
-                    className="rq-btn-ghost"
-                    title="Open Video Download Folder"
-                    onClick={() => void requiemApi.fs.openFolder(settings.videoDownloadDir)}
-                  >
-                    <FolderOpen size={13} />
-                  </button>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                className="rq-btn-cta"
-                disabled={isThisJobDownloading}
-                onClick={handleDownloadBest}
-              >
-                <Download size={15} />
-                <span>
-                  {isThisJobDownloading
-                    ? 'Downloading Highest Quality...'
-                    : `Download Highest Quality (${formatResBadge(report.quality.width, report.quality.height, report.quality.fps)})`}
-                </span>
-              </button>
-
-              {isThisJobDownloading && activeDownloadJob && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '4px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-                    <span style={{ fontSize: '12px', color: 'var(--ink-secondary)' }}>
-                      {activeDownloadJob.stage}
-                    </span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <span className="mono" style={{ fontSize: '12px' }}>
-                        {Math.round(activeDownloadJob.progress)}%
-                      </span>
-                      <button
-                        type="button"
-                        className="rq-btn-ghost"
-                        onClick={() => onCancelDownload(activeDownloadJob.id)}
-                      >
-                        <Square size={12} />
-                        <span>Cancel</span>
-                      </button>
-                    </div>
-                  </div>
-                  <div className="rq-progress-track is-running">
-                    <div
-                      className="rq-progress-fill"
-                      style={{ transform: `scaleX(${Math.max(0.02, activeDownloadJob.progress / 100)})` }}
-                    />
-                  </div>
-                </div>
-              )}
-            </section>
-          </div>
-
-          {/* Right Column: Statistics + Information & Shadowban + Quality & Streams */}
-          <div className="rq-col-stack">
-            {/* 1. Statistics */}
-            <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              <div className="rq-card-title" style={{ marginBottom: 0 }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px' }}>
-                  <Activity size={13} />
-                  <span>Statistics</span>
-                </span>
-                <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-secondary)' }}>
-                  {refreshing ? 'Syncing...' : updatedAgo || 'Live'}
-                </span>
-              </div>
-
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-                  gap: '8px',
-                }}
-              >
-                {statItems.map((item) => {
-                  const compact = formatCompact(item.value);
-                  return (
-                    <div
-                      key={item.key}
-                      style={{
-                        backgroundColor: 'var(--bg-rail)',
-                        borderRadius: 'var(--radius-control)',
-                        padding: '10px 12px',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '4px',
-                      }}
-                    >
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '6px',
-                          fontSize: '11.5px',
-                          color: 'var(--ink-secondary)',
-                        }}
-                      >
-                        <span style={{ color: 'var(--ink-muted)', display: 'flex' }}>{item.icon}</span>
-                        <span>{item.label}</span>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'baseline', gap: '6px', flexWrap: 'wrap' }}>
-                        <span
-                          className="mono"
-                          style={{
-                            fontSize: '15px',
-                            fontWeight: 600,
-                            color: 'var(--ink-primary)',
-                            fontVariantNumeric: 'tabular-nums',
-                          }}
-                        >
-                          {formatCount(item.value)}
-                        </span>
-                        {compact && (
-                          <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>
-                            {compact}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {engagementRate !== null && (
-                <div
-                  style={{
-                    display: 'flex',
+                    display: 'inline-flex',
                     alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: '8px 12px',
-                    borderRadius: 'var(--radius-control)',
-                    backgroundColor: 'var(--bg-rail)',
+                    gap: '6px',
+                    color: report?.id ? 'var(--ink-primary)' : 'var(--ink-muted)',
                     fontSize: '12px',
                   }}
                 >
-                  <span style={{ color: 'var(--ink-secondary)' }}>Engagement Rate</span>
-                  <span className="mono" style={{ fontWeight: 600, color: 'var(--ink-primary)' }}>
-                    {engagementRate}%
-                  </span>
-                </div>
-              )}
-            </section>
-
-            {/* 2. Information & Shadow ban */}
-            <section className="rq-card rq-stagger-3" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              <div className="rq-card-title" style={{ marginBottom: 0 }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px' }}>
-                  <ShieldCheck size={13} />
-                  <span>Information</span>
-                </span>
-                <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-muted)', textTransform: 'uppercase' }}>
-                  {report.platform}
-                </span>
+                  <span className="mono">{report?.id || '—'}</span>
+                  {report?.id && (copiedId ? <Check size={12} /> : <Copy size={12} style={{ color: 'var(--ink-muted)' }} />)}
+                </button>
               </div>
 
-              {/* Shadowban Highlight Box */}
               <div
                 style={{
-                  backgroundColor: report.shadowban.status === 'flagged' ? 'var(--bg-active)' : 'var(--bg-rail)',
-                  borderRadius: 'var(--radius-control)',
-                  padding: '11px 12px',
                   display: 'flex',
-                  flexDirection: 'column',
-                  gap: '5px',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '10px',
+                  padding: '8px 12px',
+                  borderRadius: 'var(--radius-control)',
+                  backgroundColor: 'var(--bg-rail)',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12.5px', fontWeight: 500 }}>
-                    {report.shadowban.status === 'flagged' ? (
-                      <AlertTriangle size={14} style={{ color: 'var(--ink-primary)' }} />
-                    ) : (
-                      <Ghost size={14} style={{ color: 'var(--ink-secondary)' }} />
-                    )}
-                    <span>Shadow ban</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12px', color: 'var(--ink-secondary)' }}>
+                  <HardDrive size={13} style={{ color: 'var(--ink-muted)' }} />
+                  <span>Source</span>
+                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                  <span className="mono" style={{ fontSize: '12px', color: report ? 'var(--ink-primary)' : 'var(--ink-muted)' }}>
+                    {report ? report.sourceLabel || report.platform : '—'}
                   </span>
-                  <span
-                    className="mono"
-                    style={{
-                      fontSize: '12px',
-                      fontWeight: 600,
-                      padding: '2px 8px',
-                      borderRadius: 'var(--radius-pill)',
-                      backgroundColor: report.shadowban.status === 'flagged' ? 'var(--bg-cta)' : 'var(--bg-control)',
-                      color: report.shadowban.status === 'flagged' ? 'var(--ink-inverse)' : 'var(--ink-primary)',
-                    }}
-                  >
-                    {report.shadowban.label}
-                  </span>
-                </div>
-                <div style={{ fontSize: '11.5px', color: 'var(--ink-secondary)', lineHeight: 1.45 }}>
-                  {report.shadowban.detail}
-                </div>
-              </div>
-
-              {/* Metadata Grid Rows */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '10px',
-                    padding: '8px 12px',
-                    borderRadius: 'var(--radius-control)',
-                    backgroundColor: 'var(--bg-rail)',
-                  }}
-                >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12px', color: 'var(--ink-secondary)' }}>
-                    <Layers size={13} style={{ color: 'var(--ink-muted)' }} />
-                    <span>ID</span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyId(report.id)}
-                    title="Copy Post ID"
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '6px',
-                      color: 'var(--ink-primary)',
-                      fontSize: '12px',
-                    }}
-                  >
-                    <span className="mono">{report.id || '—'}</span>
-                    {copiedId ? <Check size={12} /> : <Copy size={12} style={{ color: 'var(--ink-muted)' }} />}
-                  </button>
-                </div>
-
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '10px',
-                    padding: '8px 12px',
-                    borderRadius: 'var(--radius-control)',
-                    backgroundColor: 'var(--bg-rail)',
-                  }}
-                >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12px', color: 'var(--ink-secondary)' }}>
-                    <HardDrive size={13} style={{ color: 'var(--ink-muted)' }} />
-                    <span>Source</span>
-                  </span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                    <span className="mono" style={{ fontSize: '12px', color: 'var(--ink-primary)' }}>
-                      {report.sourceLabel || report.platform}
-                    </span>
-                    {report.shoreTags
-                      .filter((t) => t !== report.sourceLabel)
-                      .map((tag) => (
-                        <span key={tag} className="rq-meta-badge">
-                          {tag}
-                        </span>
-                      ))}
-                  </div>
-                </div>
-
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '10px',
-                    padding: '8px 12px',
-                    borderRadius: 'var(--radius-control)',
-                    backgroundColor: 'var(--bg-rail)',
-                  }}
-                >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12px', color: 'var(--ink-secondary)' }}>
-                    <MapPin size={13} style={{ color: 'var(--ink-muted)' }} />
-                    <span>Region</span>
-                  </span>
-                  <span style={{ fontSize: '12px', color: 'var(--ink-primary)', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-                    {regionInfo.flag && <span>{regionInfo.flag}</span>}
-                    <span>{regionInfo.name}</span>
-                    {report.region && (
-                      <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>
-                        {report.region.toUpperCase()}
+                  {report?.shoreTags
+                    .filter((t) => t !== report.sourceLabel)
+                    .map((tag) => (
+                      <span key={tag} className="rq-meta-badge">
+                        {tag}
                       </span>
-                    )}
-                  </span>
-                </div>
-
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '10px',
-                    padding: '8px 12px',
-                    borderRadius: 'var(--radius-control)',
-                    backgroundColor: 'var(--bg-rail)',
-                  }}
-                >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12px', color: 'var(--ink-secondary)' }}>
-                    <Globe size={13} style={{ color: 'var(--ink-muted)' }} />
-                    <span>Posted</span>
-                  </span>
-                  <span className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-primary)' }}>
-                    {formatPostedDate(report.createdTime)}
-                  </span>
+                    ))}
                 </div>
               </div>
-            </section>
 
-            {/* 3. Quality & Streams */}
-            <section className="rq-card rq-stagger-4" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-              <div className="rq-card-title" style={{ marginBottom: 0 }}>
-                <span>Quality & Streams</span>
-                <span className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-primary)' }}>
-                  {formatResBadge(report.quality.width, report.quality.height, report.quality.fps)}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '10px',
+                  padding: '8px 12px',
+                  borderRadius: 'var(--radius-control)',
+                  backgroundColor: 'var(--bg-rail)',
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12px', color: 'var(--ink-secondary)' }}>
+                  <MapPin size={13} style={{ color: 'var(--ink-muted)' }} />
+                  <span>Region</span>
+                </span>
+                <span style={{ fontSize: '12px', color: report ? 'var(--ink-primary)' : 'var(--ink-muted)', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  {regionInfo.flag && <span>{regionInfo.flag}</span>}
+                  <span>{report ? regionInfo.name : '—'}</span>
+                  {report?.region && (
+                    <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>
+                      {report.region.toUpperCase()}
+                    </span>
+                  )}
                 </span>
               </div>
 
-              {/* Primary Technical Spec Grid */}
               <div
                 style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-                  gap: '8px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '10px',
+                  padding: '8px 12px',
+                  borderRadius: 'var(--radius-control)',
+                  backgroundColor: 'var(--bg-rail)',
                 }}
               >
-                <div style={{ backgroundColor: 'var(--bg-rail)', borderRadius: 'var(--radius-control)', padding: '8px 10px' }}>
-                  <div style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>Original</div>
-                  <div className="mono" style={{ fontSize: '12.5px', fontWeight: 600, marginTop: '2px' }}>
-                    {report.quality.width && report.quality.height
-                      ? `${report.quality.width}×${report.quality.height}`
-                      : '—'}
-                  </div>
-                </div>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12px', color: 'var(--ink-secondary)' }}>
+                  <Globe size={13} style={{ color: 'var(--ink-muted)' }} />
+                  <span>Posted</span>
+                </span>
+                <span className="mono" style={{ fontSize: '11.5px', color: report ? 'var(--ink-primary)' : 'var(--ink-muted)' }}>
+                  {formatPostedDate(report?.createdTime)}
+                </span>
+              </div>
+            </div>
+          </section>
 
-                <div style={{ backgroundColor: 'var(--bg-rail)', borderRadius: 'var(--radius-control)', padding: '8px 10px' }}>
-                  <div style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>Bitrate</div>
-                  <div className="mono" style={{ fontSize: '12.5px', fontWeight: 600, marginTop: '2px' }}>
-                    {formatBitrate(report.quality.bitrateBps)}
-                  </div>
-                </div>
+          {/* 3. Quality & Streams */}
+          <section className="rq-card rq-stagger-4" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            <div className="rq-card-title" style={{ marginBottom: 0 }}>
+              <span>Quality</span>
+              <span className="mono" style={{ fontSize: '11.5px', color: report ? 'var(--ink-primary)' : 'var(--ink-muted)' }}>
+                {report ? formatResBadge(report.quality.width, report.quality.height, report.quality.fps) : 'NA'}
+              </span>
+            </div>
 
-                <div style={{ backgroundColor: 'var(--bg-rail)', borderRadius: 'var(--radius-control)', padding: '8px 10px' }}>
-                  <div style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>Codec · Size</div>
-                  <div className="mono" style={{ fontSize: '12.5px', fontWeight: 600, marginTop: '2px', textTransform: 'uppercase' }}>
-                    {(report.quality.codec || '—')} · {formatSizeMb(report.quality.bytes)}
-                  </div>
-                </div>
-
-                <div style={{ backgroundColor: 'var(--bg-rail)', borderRadius: 'var(--radius-control)', padding: '8px 10px', gridColumn: 'span 2' }}>
-                  <div style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>Color / Dynamic Range</div>
-                  <div className="mono" style={{ fontSize: '12px', fontWeight: 500, marginTop: '2px' }}>
-                    {report.quality.hdrSignal || 'SDR · BT.709'}
-                  </div>
-                </div>
-
-                <div style={{ backgroundColor: 'var(--bg-rail)', borderRadius: 'var(--radius-control)', padding: '8px 10px' }}>
-                  <div style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>VQ Score</div>
-                  <div className="mono" style={{ fontSize: '12.5px', fontWeight: 600, marginTop: '2px' }}>
-                    {report.quality.vqScore !== null && report.quality.vqScore !== undefined
-                      ? report.quality.vqScore
-                      : '—'}
-                  </div>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+                gap: '8px',
+              }}
+            >
+              <div style={{ backgroundColor: 'var(--bg-rail)', borderRadius: 'var(--radius-control)', padding: '8px 10px' }}>
+                <div style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>Original</div>
+                <div className="mono" style={{ fontSize: '12.5px', fontWeight: 600, marginTop: '2px', color: report ? 'var(--ink-primary)' : 'var(--ink-muted)' }}>
+                  {report?.quality.width && report?.quality.height
+                    ? `${report.quality.width}×${report.quality.height}`
+                    : '—'}
                 </div>
               </div>
 
-              {/* Stream Variants */}
-              {report.streams && report.streams.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '2px' }}>
-                  {report.streams.slice(0, 6).map((s, idx) => (
-                    <div
-                      key={`${s.label}_${idx}`}
+              <div style={{ backgroundColor: 'var(--bg-rail)', borderRadius: 'var(--radius-control)', padding: '8px 10px' }}>
+                <div style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>Bitrate</div>
+                <div className="mono" style={{ fontSize: '12.5px', fontWeight: 600, marginTop: '2px', color: report ? 'var(--ink-primary)' : 'var(--ink-muted)' }}>
+                  {formatBitrate(report?.quality.bitrateBps)}
+                </div>
+              </div>
+
+              <div style={{ backgroundColor: 'var(--bg-rail)', borderRadius: 'var(--radius-control)', padding: '8px 10px' }}>
+                <div style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>Codec · Size</div>
+                <div className="mono" style={{ fontSize: '12.5px', fontWeight: 600, marginTop: '2px', textTransform: 'uppercase', color: report ? 'var(--ink-primary)' : 'var(--ink-muted)' }}>
+                  {report ? `${report.quality.codec || '—'} · ${formatSizeMb(report.quality.bytes)}` : '—'}
+                </div>
+              </div>
+
+              <div style={{ backgroundColor: 'var(--bg-rail)', borderRadius: 'var(--radius-control)', padding: '8px 10px', gridColumn: 'span 2' }}>
+                <div style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>Color</div>
+                <div className="mono" style={{ fontSize: '12px', fontWeight: 500, marginTop: '2px', color: report ? 'var(--ink-primary)' : 'var(--ink-muted)' }}>
+                  {report?.quality.hdrSignal || '—'}
+                </div>
+              </div>
+
+              <div style={{ backgroundColor: 'var(--bg-rail)', borderRadius: 'var(--radius-control)', padding: '8px 10px' }}>
+                <div style={{ fontSize: '11px', color: 'var(--ink-muted)' }}>VQ Score</div>
+                <div className="mono" style={{ fontSize: '12.5px', fontWeight: 600, marginTop: '2px', color: report ? 'var(--ink-primary)' : 'var(--ink-muted)' }}>
+                  {report?.quality.vqScore !== null && report?.quality.vqScore !== undefined
+                    ? report.quality.vqScore
+                    : '—'}
+                </div>
+              </div>
+            </div>
+
+            {report?.streams && report.streams.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '2px' }}>
+                {report.streams.slice(0, 6).map((s, idx) => (
+                  <div
+                    key={`${s.label}_${idx}`}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '10px',
+                      padding: '8px 10px',
+                      borderRadius: 'var(--radius-control)',
+                      backgroundColor: idx === 0 ? 'var(--bg-control)' : 'var(--bg-rail)',
+                    }}
+                  >
+                    <span
+                      className="mono"
                       style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '10px',
-                        padding: '8px 10px',
-                        borderRadius: 'var(--radius-control)',
-                        backgroundColor: idx === 0 ? 'var(--bg-control)' : 'var(--bg-rail)',
+                        fontSize: '11.5px',
+                        color: idx === 0 ? 'var(--ink-primary)' : 'var(--ink-secondary)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
                       }}
                     >
-                      <span
-                        className="mono"
-                        style={{
-                          fontSize: '11.5px',
-                          color: idx === 0 ? 'var(--ink-primary)' : 'var(--ink-secondary)',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {s.label}
-                      </span>
-                      <span
-                        className="mono"
-                        style={{
-                          fontSize: '11px',
-                          color: 'var(--ink-secondary)',
-                          flexShrink: 0,
-                        }}
-                      >
-                        {formatResBadge(s.width, s.height, s.fps)}
-                        {s.bitrateBps > 0 ? ` · ${formatBitrate(s.bitrateBps)}` : ''}
-                        {s.codec ? ` · ${s.codec}` : ''}
-                        {s.bytes > 0 ? ` · ${formatSizeMb(s.bytes)}` : ''}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
-          </div>
+                      {s.label}
+                    </span>
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: '11px',
+                        color: 'var(--ink-secondary)',
+                        flexShrink: 0,
+                      }}
+                    >
+                      {formatResBadge(s.width, s.height, s.fps)}
+                      {s.bitrateBps > 0 ? ` · ${formatBitrate(s.bitrateBps)}` : ''}
+                      {s.codec ? ` · ${s.codec}` : ''}
+                      {s.bytes > 0 ? ` · ${formatSizeMb(s.bytes)}` : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         </div>
-      )}
+      </div>
     </div>
   );
 };

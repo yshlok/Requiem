@@ -109,45 +109,47 @@ def load_proteus_model(
 def infer_2x_then_1x(
     model: SRVGGNetCompact, x: torch.Tensor, tile_size: int = 1280, tile_pad: int = 24
 ) -> torch.Tensor:
-    """Runs 2x OpenProteus neural restoration (tiled on >2.8MP frames) -> antialiased 1x."""
+    """Runs 2x OpenProteus neural restoration (tiled on >2.8MP frames) -> crisp area 1x + edge micro-contrast."""
     n, c, h, w = x.shape
     if h * w <= 2600 * 1500:
         up = model(x)
-        return F.interpolate(
-            up, size=(h, w), mode="bicubic", align_corners=False, antialias=True
-        ).clamp_(0.0, 1.0)
+        down = F.interpolate(up, size=(h, w), mode="area").clamp_(0.0, 1.0)
+    else:
+        # Spatial tiled inference with clean overlap crop for 4K/UHD VRAM safety
+        down = torch.zeros_like(x)
+        tiles_y = (h + tile_size - 1) // tile_size
+        tiles_x = (w + tile_size - 1) // tile_size
+        for ty in range(tiles_y):
+            for tx in range(tiles_x):
+                ofs_x = tx * tile_size
+                ofs_y = ty * tile_size
+                in_x1 = max(ofs_x - tile_pad, 0)
+                in_x2 = min(ofs_x + tile_size + tile_pad, w)
+                in_y1 = max(ofs_y - tile_pad, 0)
+                in_y2 = min(ofs_y + tile_size + tile_pad, h)
 
-    # Spatial tiled inference with clean overlap crop for 4K/UHD VRAM safety
-    out = torch.zeros_like(x)
-    tiles_y = (h + tile_size - 1) // tile_size
-    tiles_x = (w + tile_size - 1) // tile_size
-    for ty in range(tiles_y):
-        for tx in range(tiles_x):
-            ofs_x = tx * tile_size
-            ofs_y = ty * tile_size
-            in_x1 = max(ofs_x - tile_pad, 0)
-            in_x2 = min(ofs_x + tile_size + tile_pad, w)
-            in_y1 = max(ofs_y - tile_pad, 0)
-            in_y2 = min(ofs_y + tile_size + tile_pad, h)
+                tile = x[:, :, in_y1:in_y2, in_x1:in_x2]
+                up_tile = model(tile)
+                restored = F.interpolate(
+                    up_tile,
+                    size=(in_y2 - in_y1, in_x2 - in_x1),
+                    mode="area",
+                ).clamp_(0.0, 1.0)
 
-            tile = x[:, :, in_y1:in_y2, in_x1:in_x2]
-            up_tile = model(tile)
-            restored = F.interpolate(
-                up_tile,
-                size=(in_y2 - in_y1, in_x2 - in_x1),
-                mode="bicubic",
-                align_corners=False,
-                antialias=True,
-            ).clamp_(0.0, 1.0)
+                crop_x1 = ofs_x - in_x1
+                crop_y1 = ofs_y - in_y1
+                crop_x2 = crop_x1 + min(tile_size, w - ofs_x)
+                crop_y2 = crop_y1 + min(tile_size, h - ofs_y)
+                down[:, :, ofs_y : min(ofs_y + tile_size, h), ofs_x : min(ofs_x + tile_size, w)] = (
+                    restored[:, :, crop_y1:crop_y2, crop_x1:crop_x2]
+                )
 
-            crop_x1 = ofs_x - in_x1
-            crop_y1 = ofs_y - in_y1
-            crop_x2 = crop_x1 + min(tile_size, w - ofs_x)
-            crop_y2 = crop_y1 + min(tile_size, h - ofs_y)
-            out[:, :, ofs_y : min(ofs_y + tile_size, h), ofs_x : min(ofs_x + tile_size, w)] = (
-                restored[:, :, crop_y1:crop_y2, crop_x1:crop_x2]
-            )
-    return out
+    # Recover crisp edge micro-contrast in float32 (area 2x->1x avoids bicubic softening)
+    d32 = down.float()
+    blurred = F.avg_pool2d(F.pad(d32, (1, 1, 1, 1), mode="reflect"), 3, 1)
+    detail = d32 - blurred
+    crisp = (d32 + torch.clamp(detail * 0.28, -0.06, 0.06)).clamp_(0.0, 1.0)
+    return crisp.to(x.dtype)
 
 
 class PerceptualFallbackRestorer:

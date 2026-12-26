@@ -107,7 +107,7 @@ export interface PatcherPreferences {
   showLog: boolean;
 }
 
-export type EncoderPreset = 'xw_tt' | 'xw_ig' | 'custom';
+export type EncoderPreset = 'xw_tt' | 'xw_ig' | 'custom' | '';
 export type EncoderResolution = '1080p' | '4k';
 export type EncoderRateMode = 'crf' | 'bitrate';
 
@@ -117,6 +117,7 @@ export interface EncoderPreferences {
   rateMode: EncoderRateMode;
   crf: number;
   bitrateMbps: number;
+  bitrateKbps?: number;
 }
 
 export type QueueFilter = 'all' | 'active' | 'completed' | 'download' | 'svfi' | 'patcher' | 'encoder' | 'separation';
@@ -433,6 +434,7 @@ export interface EncoderRequest {
   rateMode: EncoderRateMode;
   crf: number;
   bitrateMbps: number;
+  bitrateKbps?: number;
   outputDir?: string;
 }
 
@@ -561,6 +563,7 @@ export interface AnalyzerReport {
   musicTitle: string;
   thumbnail: string;
   bestDownloadUrl: string;
+  previewUrl?: string;
   streams: AnalyzerStreamItem[];
   cachedVideoPath: string;
   fetchedAt: number;

@@ -283,16 +283,18 @@ pub struct EncoderPreferences {
     pub rate_mode: String,
     pub crf: u32,
     pub bitrate_mbps: f64,
+    pub bitrate_kbps: u32,
 }
 
 impl Default for EncoderPreferences {
     fn default() -> Self {
         Self {
-            preset: "xw_tt".into(),
+            preset: String::new(),
             resolution: "1080p".into(),
             rate_mode: "crf".into(),
             crf: 12,
-            bitrate_mbps: 25.0,
+            bitrate_mbps: 15.0,
+            bitrate_kbps: 15000,
         }
     }
 }
@@ -492,11 +494,15 @@ fn default_hdr_strength() -> String { "natural".into() }
 pub struct EncoderRequest {
     pub id: String,
     pub input_path: String,
+    #[serde(default)]
     pub preset: String,
     pub resolution: String,
     pub rate_mode: String,
     pub crf: u32,
+    #[serde(default)]
     pub bitrate_mbps: f64,
+    #[serde(default)]
+    pub bitrate_kbps: u32,
     pub output_dir: Option<String>,
 }
 

@@ -138,13 +138,12 @@ pub async fn analyze_url_and_cache(url: String) -> Result<AnalyzerCacheState, St
     if trimmed.is_empty() {
         return Err("Paste a video URL to analyze.".into());
     }
-    let cache_dir = analyzer_cache_dir();
-    let report = invoke_analyzer_worker(&trimmed, false, Some(&cache_dir), None).await?;
+    // Phase 1: Return telemetry immediately (~1s) without blocking on preview video download
+    let mut report = invoke_analyzer_worker(&trimmed, false, None, None).await?;
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("cachedVideoPath".into(), Value::String(String::new()));
+    }
 
-    let cached_video_path = report["cachedVideoPath"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
     let fetched_at = report["fetchedAt"].as_u64().unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -154,12 +153,95 @@ pub async fn analyze_url_and_cache(url: String) -> Result<AnalyzerCacheState, St
 
     let state = AnalyzerCacheState {
         url: trimmed,
-        cached_video_path,
+        cached_video_path: String::new(),
         report,
         last_updated: fetched_at,
     };
     save_analyzer_cache(&state);
     Ok(state)
+}
+
+pub async fn cache_active_preview() -> Result<AnalyzerCacheState, String> {
+    let mut existing = load_analyzer_cache().ok_or_else(|| "No active analyzed URL.".to_string())?;
+    let cache_dir = analyzer_cache_dir();
+
+    let bins = resolve_binaries().await;
+    let python = bins
+        .python
+        .ok_or_else(|| "Python runtime (.venv) not found.".to_string())?;
+    let script = get_engine_root().join("worker_analyzer.py");
+    if !script.exists() {
+        return Err("engine/worker_analyzer.py not found.".into());
+    }
+
+    let preview_url = existing.report["previewUrl"].as_str().unwrap_or_default().to_string();
+    let best_url = existing.report["bestDownloadUrl"].as_str().unwrap_or_default().to_string();
+    let codec = existing.report["quality"]["codec"].as_str().unwrap_or_default().to_string();
+
+    let mut args: Vec<String> = vec![
+        "-u".into(),
+        script.to_string_lossy().to_string(),
+        "--url".into(),
+        existing.url.clone(),
+        "--cache-only".into(),
+        "--cache-dir".into(),
+        cache_dir.to_string_lossy().to_string(),
+        "--preview-url".into(),
+        preview_url,
+        "--best-url".into(),
+        best_url,
+        "--codec".into(),
+        codec,
+    ];
+    if let Some(ff) = &bins.ffmpeg {
+        args.extend(["--ffmpeg-bin".into(), ff.to_string_lossy().to_string()]);
+    }
+    if let Some(fp) = &bins.ffprobe {
+        args.extend(["--ffprobe-bin".into(), fp.to_string_lossy().to_string()]);
+    }
+    if let Some(yt) = &bins.yt_dlp {
+        args.extend(["--ytdlp-bin".into(), yt.to_string_lossy().to_string()]);
+    }
+    if let Some(nd) = &bins.node {
+        args.extend(["--node-bin".into(), nd.to_string_lossy().to_string()]);
+    }
+
+    let mut cmd = Command::new(python);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(&args);
+    cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let out = cmd.output().await.map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let json_line = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("[RESULT]"))
+        .ok_or_else(|| "Preview caching returned no result.".to_string())?;
+    let v: Value = serde_json::from_str(json_line).map_err(|e| e.to_string())?;
+    let cached_path = v["cachedVideoPath"].as_str().unwrap_or_default().to_string();
+    let tags = v["shoreTags"].as_array().cloned().unwrap_or_default();
+
+    if !cached_path.is_empty() {
+        existing.cached_video_path = cached_path.clone();
+        if let Some(obj) = existing.report.as_object_mut() {
+            obj.insert("cachedVideoPath".into(), Value::String(cached_path));
+            let existing_tags_empty = obj
+                .get("shoreTags")
+                .and_then(|x| x.as_array())
+                .map(|a| a.is_empty())
+                .unwrap_or(true);
+            if existing_tags_empty && !tags.is_empty() {
+                if let Some(first_tag) = tags.first().and_then(|t| t.as_str()) {
+                    obj.insert("sourceLabel".into(), Value::String(first_tag.to_string()));
+                }
+                obj.insert("shoreTags".into(), Value::Array(tags));
+            }
+        }
+        save_analyzer_cache(&existing);
+    }
+    Ok(existing)
 }
 
 pub async fn refresh_cached_stats() -> Result<AnalyzerCacheState, String> {

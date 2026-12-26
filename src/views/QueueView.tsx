@@ -110,10 +110,8 @@ export const QueueView: React.FC<QueueViewProps> = ({
     <div className="rq-main-inner">
       <div className="rq-page-header" style={{ flexWrap: 'wrap' }}>
         <div>
-          <h1 className="rq-page-title">Queue & Library</h1>
-          <p className="rq-page-subtitle">
-            Manage active jobs and route finished media between Downloader, Interpolation, Patcher, Encoder, and Vocal Remover
-          </p>
+          <h1 className="rq-page-title">Queue</h1>
+          <p className="rq-page-subtitle">Active jobs & completed outputs</p>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>

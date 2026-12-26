@@ -238,7 +238,7 @@ def fetch_tiktok_direct_item(url: str) -> Tuple[Optional[Dict[str, Any]], Option
                 "Accept-Language": "en-US,en;q=0.9",
             },
         )
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
             html = resp.read().decode("utf-8", errors="replace")
         m = re.search(
             r"<script[^>]*id=['\"]__UNIVERSAL_DATA_FOR_REHYDRATION__['\"][^>]*>(.*?)</script>",
@@ -325,10 +325,7 @@ def extract_tiktok_report(
     else:
         shadow_status = "clear"
         shadow_label = "No"
-        if di:
-            shadow_detail = "FYP Eligible · Public · is_nff_or_nr: false · Status OK"
-        else:
-            shadow_detail = "FYP Eligible · Not-For-Feed flag: false · Publicly reachable"
+        shadow_detail = ""
 
     vq_score = safe_float(di_video.get("VQScore") or tw.get("vq_score"))
     hd_url = tw.get("hdplay") if isinstance(tw.get("hdplay"), str) else ""
@@ -350,7 +347,11 @@ def extract_tiktok_report(
     if not stats_only:
         probe_target = best_url or cached_video_path or ""
         if probe_target:
-            pinfo = probe_stream_with_ffprobe(ffprobe_bin, probe_target)
+            with ThreadPoolExecutor(max_workers=2) as p2:
+                f_probe = p2.submit(probe_stream_with_ffprobe, ffprobe_bin, probe_target)
+                f_sig = p2.submit(inspect_mp4_shore_signature, best_url, cached_video_path)
+                pinfo = f_probe.result()
+                mp4_tags = f_sig.result()
             if pinfo:
                 width = pinfo.get("width") or width
                 height = pinfo.get("height") or height
@@ -360,8 +361,6 @@ def extract_tiktok_report(
                 size_bytes = pinfo.get("bytes") or size_bytes
                 duration = pinfo.get("duration") or duration
                 hdr_signal = pinfo.get("hdrSignal") or hdr_signal
-
-        mp4_tags = inspect_mp4_shore_signature(best_url, cached_video_path)
 
         # Populate structured quality streams
         for b in (di_video.get("bitrateInfo") or [])[:12]:
@@ -456,6 +455,7 @@ def extract_tiktok_report(
         "musicTitle": str((tw.get("music_info") or {}).get("title") or (di.get("music") or {}).get("title") or ""),
         "thumbnail": str(tw.get("origin_cover") or tw.get("cover") or ""),
         "bestDownloadUrl": best_url,
+        "previewUrl": play_url or best_url,
         "streams": streams[:8],
     }
 
@@ -623,16 +623,18 @@ def cache_playable_preview(
     tmp_dest = cache_dir / f"preview_{h}.tmp.mp4"
     tmp_dest.unlink(missing_ok=True)
 
-    direct_url = str(report.get("bestDownloadUrl") or "")
-    if direct_url.startswith("https://"):
+    preview_url = str(report.get("previewUrl") or report.get("bestDownloadUrl") or "")
+    best_url = str(report.get("bestDownloadUrl") or "")
+    stream_url = preview_url if preview_url.startswith("https://") else best_url
+    if stream_url.startswith("https://"):
         raw_tmp = cache_dir / f"preview_{h}.raw.mp4"
         raw_tmp.unlink(missing_ok=True)
         try:
             req = urllib.request.Request(
-                direct_url,
+                stream_url,
                 headers={"User-Agent": UA_BROWSER, "Referer": "https://www.tiktok.com/"},
             )
-            with urllib.request.urlopen(req, timeout=30) as resp, open(raw_tmp, "wb") as out_f:
+            with urllib.request.urlopen(req, timeout=25) as resp, open(raw_tmp, "wb") as out_f:
                 while True:
                     chunk = resp.read(262144)
                     if not chunk:
@@ -642,24 +644,36 @@ def cache_playable_preview(
             raw_tmp.unlink(missing_ok=True)
 
         if raw_tmp.is_file() and raw_tmp.stat().st_size > 10_000:
+            # Fast remux first (play_url is H.264 AAC MP4), transcoding only if stream isn't H.264
+            fast_copy = run_capture(
+                [ffmpeg_bin, "-y", "-v", "error", "-i", str(raw_tmp), "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp_dest)],
+                timeout=20,
+            )
             codec = str((report.get("quality") or {}).get("codec") or "").lower()
-            need_transcode = "hevc" in codec or "h265" in codec or "vp9" in codec or "av1" in codec
-            cmd = [ffmpeg_bin, "-y", "-v", "error", "-i", str(raw_tmp)]
-            if need_transcode:
-                cmd.extend([
-                    "-vf", "scale=w='min(iw,1080)':h=-2:force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p",
-                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "128k",
-                ])
-            else:
-                cmd.extend(["-c", "copy"])
-            cmd.extend(["-movflags", "+faststart", str(tmp_dest)])
-            res = run_capture(cmd, timeout=60)
-            raw_tmp.unlink(missing_ok=True)
-            if res.returncode == 0 and tmp_dest.is_file() and tmp_dest.stat().st_size > 10_000:
+            need_transcode = stream_url == best_url and any(c in codec for c in ("hevc", "h265", "vp9", "av1"))
+            if not need_transcode and fast_copy.returncode == 0 and tmp_dest.is_file() and tmp_dest.stat().st_size > 10_000:
+                raw_tmp.unlink(missing_ok=True)
                 os.replace(tmp_dest, dest)
                 return str(dest)
             tmp_dest.unlink(missing_ok=True)
+
+            # GPU NVENC fast transcode -> libx264 ultrafast fallback
+            for v_enc in (
+                ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "23"],
+                ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "22"],
+            ):
+                cmd = [
+                    ffmpeg_bin, "-y", "-v", "error", "-i", str(raw_tmp),
+                    "-vf", "scale=w='min(iw,1080)':h=-2:force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p",
+                    *v_enc, "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp_dest),
+                ]
+                res = run_capture(cmd, timeout=45)
+                if res.returncode == 0 and tmp_dest.is_file() and tmp_dest.stat().st_size > 10_000:
+                    raw_tmp.unlink(missing_ok=True)
+                    os.replace(tmp_dest, dest)
+                    return str(dest)
+                tmp_dest.unlink(missing_ok=True)
         raw_tmp.unlink(missing_ok=True)
 
     # Generic fallback via yt-dlp (cap 1080p H.264/AAC MP4 for fast preview caching)
@@ -689,6 +703,10 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Requiem Analyzer Worker")
     p.add_argument("--url", required=True)
     p.add_argument("--stats-only", action="store_true")
+    p.add_argument("--cache-only", action="store_true")
+    p.add_argument("--preview-url", default="")
+    p.add_argument("--best-url", default="")
+    p.add_argument("--codec", default="")
     p.add_argument("--cache-dir", default="")
     p.add_argument("--cached-video", default="")
     p.add_argument("--ffmpeg-bin", default="ffmpeg")
@@ -710,6 +728,27 @@ def main() -> int:
     platform = detect_platform(url)
 
     try:
+        if args.cache_only:
+            stub_report = {
+                "previewUrl": args.preview_url,
+                "bestDownloadUrl": args.best_url,
+                "quality": {"codec": args.codec},
+            }
+            cached_path = cache_playable_preview(
+                url=url,
+                report=stub_report,
+                cache_dir=Path(args.cache_dir),
+                ffmpeg_bin=args.ffmpeg_bin,
+                ytdlp_bin=args.ytdlp_bin,
+                node_bin=args.node_bin,
+            )
+            tags = inspect_mp4_shore_signature("", cached_path) if cached_path else []
+            print(
+                "[RESULT]" + json.dumps({"cachedVideoPath": cached_path, "shoreTags": tags}, ensure_ascii=False),
+                flush=True,
+            )
+            return 0
+
         if not args.stats_only:
             emit_progress(15, "Fetching post telemetry", f"Inspecting {platform} metadata & stats...")
         if platform == "tiktok":

@@ -19,6 +19,7 @@ interface PatcherViewProps {
   incomingFilePath: string | null;
   onClearIncomingFile: () => void;
   activeJob: QueueJob | undefined;
+  latestCompleted?: QueueJob;
   queuedCount: number;
   onStartPatcher: (req: PatcherRequest, title: string) => void;
   onCancelPatcher: (id: string) => void;
@@ -54,6 +55,7 @@ export const PatcherView: React.FC<PatcherViewProps> = ({
   incomingFilePath,
   onClearIncomingFile,
   activeJob,
+  latestCompleted,
   queuedCount,
   onStartPatcher,
   onCancelPatcher,
@@ -165,9 +167,7 @@ export const PatcherView: React.FC<PatcherViewProps> = ({
       <div className="rq-page-header" style={{ flexWrap: 'wrap' }}>
         <div>
           <h1 className="rq-page-title">Patcher</h1>
-          <p className="rq-page-subtitle">
-            TikTok Upload Bypass · Zero-Compression Remux & SDR → HDR10 Mastering
-          </p>
+          <p className="rq-page-subtitle">Container bypass & HDR mastering</p>
         </div>
 
         {queuedCount > 0 && (
@@ -342,6 +342,19 @@ export const PatcherView: React.FC<PatcherViewProps> = ({
                 </div>
               </div>
             )}
+
+            {!activeJob && latestCompleted?.status === 'completed' && latestCompleted.outputPath && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', paddingTop: '2px' }}>
+                <button
+                  type="button"
+                  className="rq-btn-ghost"
+                  onClick={() => void requiemApi.fs.revealFile(latestCompleted.outputPath!, latestCompleted.outputDir)}
+                >
+                  <FolderOpen size={13} />
+                  <span>Reveal Output</span>
+                </button>
+              </div>
+            )}
           </section>
         </div>
 
@@ -413,25 +426,6 @@ export const PatcherView: React.FC<PatcherViewProps> = ({
               {limitWarning}
             </div>
           )}
-
-          <div
-            style={{
-              backgroundColor: 'var(--bg-rail)',
-              borderRadius: 'var(--radius-control)',
-              padding: '12px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '6px',
-              fontSize: '11.5px',
-              color: 'var(--ink-secondary)',
-              lineHeight: 1.45,
-            }}
-          >
-            <div style={{ color: 'var(--ink-primary)', fontWeight: 600 }}>What this does locally</div>
-            <div>· Strips encoder watermarks, timestamps, and SEI tags inside MP4 atoms cleanly</div>
-            <div>· Applies the side-stereo AAC tail patch used for TikTok high-quality ingest</div>
-            <div>· Preserves original H.264 / H.265 / Dolby Vision stream zero-loss (No Compression) or converts SDR to 10-bit PQ HDR10 (HDR)</div>
-          </div>
         </section>
       </div>
     </div>

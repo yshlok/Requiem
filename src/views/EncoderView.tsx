@@ -1,12 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Film, FolderOpen, Gauge, Square, Upload, X } from 'lucide-react';
+import { Film, FolderOpen, Gauge, ShieldCheck, Square, Upload, X } from 'lucide-react';
 import { requiemApi } from '../api/tauri';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { VideoPreviewPlayer } from '../components/VideoPreviewPlayer';
 import type {
   AppSettings,
   EncoderPreferences,
-  EncoderPreset,
   EncoderRateMode,
   EncoderRequest,
   EncoderResolution,
@@ -20,24 +19,13 @@ interface EncoderViewProps {
   incomingFilePath: string | null;
   onClearIncomingFile: () => void;
   activeJob: QueueJob | undefined;
+  latestCompleted?: QueueJob;
   queuedCount: number;
   onStartEncoder: (req: EncoderRequest, title: string) => void;
   onCancelEncoder: (id: string) => void;
+  onSendToPatcher?: (filePath: string) => void;
   onNotify: (msg: string) => void;
 }
-
-const PRESETS: Array<{ value: EncoderPreset; label: string; desc: string }> = [
-  {
-    value: 'xw_tt',
-    label: 'XW - TT (TikTok)',
-    desc: '1080p short-edge · RF 12 crisp master · Same FPS · 320k 48kHz AAC',
-  },
-  {
-    value: 'xw_ig',
-    label: 'XW - IG (Instagram)',
-    desc: '4K resolution (up to 2160p) · RF 19 compact size · Same FPS · 320k AAC',
-  },
-];
 
 const RESOLUTIONS: Array<{ value: EncoderResolution; label: string }> = [
   { value: '1080p', label: '1080p' },
@@ -46,11 +34,8 @@ const RESOLUTIONS: Array<{ value: EncoderResolution; label: string }> = [
 
 const RATE_MODES: Array<{ value: EncoderRateMode; label: string }> = [
   { value: 'crf', label: 'Constant Quality (RF)' },
-  { value: 'bitrate', label: 'Target Bitrate' },
+  { value: 'bitrate', label: 'Average Bitrate' },
 ];
-
-const CRF_CHIPS = [12, 16, 19, 22];
-const BITRATE_CHIPS = [15, 25, 45, 70];
 
 function makeEven(n: number): number {
   return Math.max(2, Math.floor(n / 2) * 2);
@@ -84,21 +69,30 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
   incomingFilePath,
   onClearIncomingFile,
   activeJob,
+  latestCompleted,
   queuedCount,
   onStartEncoder,
   onCancelEncoder,
+  onSendToPatcher,
   onNotify,
 }) => {
   const prefs = settings.uiPreferences.encoder;
-  const activePreset: EncoderPreset = prefs.preset === 'xw_ig' ? 'xw_ig' : prefs.preset === 'custom' ? 'custom' : 'xw_tt';
   const activeRes: EncoderResolution = prefs.resolution === '4k' ? '4k' : '1080p';
   const activeRateMode: EncoderRateMode = prefs.rateMode === 'bitrate' ? 'bitrate' : 'crf';
-  const activeCrf = Number.isFinite(prefs.crf) ? Math.max(8, Math.min(30, prefs.crf)) : 12;
-  const activeBitrate = Number.isFinite(prefs.bitrateMbps) ? Math.max(2, Math.min(180, prefs.bitrateMbps)) : 25;
+  const activeCrf = Number.isFinite(prefs.crf) ? Math.max(0, Math.min(40, prefs.crf)) : 12;
+  const savedKbps =
+    prefs.bitrateKbps && prefs.bitrateKbps > 0
+      ? prefs.bitrateKbps
+      : Math.round((prefs.bitrateMbps || 15) * 1000);
 
+  const [kbpsDraft, setKbpsDraft] = useState<string>(String(savedKbps));
   const [probe, setProbe] = useState<MediaProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
   const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    setKbpsDraft(String(savedKbps));
+  }, [savedKbps]);
 
   const patchPrefs = (patch: Partial<EncoderPreferences>) => {
     onUpdateSettings({
@@ -107,23 +101,16 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
         ...settings.uiPreferences,
         encoder: {
           ...prefs,
-          preset: activePreset,
+          preset: '',
           resolution: activeRes,
           rateMode: activeRateMode,
           crf: activeCrf,
-          bitrateMbps: activeBitrate,
+          bitrateMbps: savedKbps / 1000,
+          bitrateKbps: savedKbps,
           ...patch,
         },
       },
     });
-  };
-
-  const applyPreset = (preset: 'xw_tt' | 'xw_ig') => {
-    if (preset === 'xw_tt') {
-      patchPrefs({ preset: 'xw_tt', resolution: '1080p', rateMode: 'crf', crf: 12 });
-    } else {
-      patchPrefs({ preset: 'xw_ig', resolution: '4k', rateMode: 'crf', crf: 19 });
-    }
   };
 
   const loadVideo = async (filePath: string) => {
@@ -132,7 +119,7 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
       const res = await requiemApi.media.probeFile(filePath);
       setProbe(res);
     } catch (e) {
-      onNotify(typeof e === 'string' ? e : 'Could not inspect selected video.');
+      onNotify(typeof e === 'string' ? e : 'Could not inspect video file.');
     } finally {
       setProbing(false);
     }
@@ -171,25 +158,32 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
     return computeTargetDimensions(probe.width, probe.height, activeRes);
   }, [probe, activeRes]);
 
+  const parsedKbps = useMemo(() => {
+    const v = parseInt(kbpsDraft.replace(/[^\d]/g, ''), 10);
+    return Number.isFinite(v) && v > 0 ? Math.max(250, Math.min(300000, v)) : savedKbps;
+  }, [kbpsDraft, savedKbps]);
+
   const estimatedMb = useMemo(() => {
     if (!probe?.duration || activeRateMode !== 'bitrate') return null;
-    const totalKbps = activeBitrate * 1000 + 320;
+    const totalKbps = parsedKbps + 320;
     return ((totalKbps * 1000) / 8 * probe.duration) / (1024 * 1024);
-  }, [probe, activeRateMode, activeBitrate]);
+  }, [probe, activeRateMode, parsedKbps]);
 
   const handleStart = () => {
     if (!probe) return;
     const dims = targetDims ? `${targetDims[0]}×${targetDims[1]}` : activeRes.toUpperCase();
-    const rateTxt = activeRateMode === 'bitrate' ? `${activeBitrate} Mbps` : `RF ${activeCrf}`;
+    const rateTxt =
+      activeRateMode === 'bitrate' ? `${parsedKbps} kbps` : `RF ${activeCrf}`;
     onStartEncoder(
       {
         id: `enc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         inputPath: probe.path,
-        preset: activePreset,
+        preset: '',
         resolution: activeRes,
         rateMode: activeRateMode,
         crf: activeCrf,
-        bitrateMbps: activeBitrate,
+        bitrateMbps: parsedKbps / 1000,
+        bitrateKbps: parsedKbps,
         outputDir: settings.encoderDir,
       },
       `${probe.fileName} (${dims} · ${rateTxt})`
@@ -201,9 +195,7 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
       <div className="rq-page-header" style={{ flexWrap: 'wrap' }}>
         <div>
           <h1 className="rq-page-title">Encoder</h1>
-          <p className="rq-page-subtitle">
-            Social Media Mastering · H.264 High@L5.2 · Source FPS & 320k AAC
-          </p>
+          <p className="rq-page-subtitle">H.264 · Source FPS · 320k AAC</p>
         </div>
 
         {queuedCount > 0 && (
@@ -214,7 +206,7 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
       </div>
 
       <div className="rq-svfi-grid">
-        {/* Left Column: Preview Card + Separate Folder/CTA Container Below */}
+        {/* Left Column: Preview + Output & Encode CTA */}
         <div className="rq-col-stack">
           <section className="rq-card rq-stagger-1" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
             <div className="rq-card-title" style={{ marginBottom: 0 }}>
@@ -246,7 +238,7 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
               >
                 <Upload size={26} aria-hidden="true" style={{ color: 'var(--ink-secondary)' }} />
                 <div style={{ fontSize: '14px', fontWeight: 500 }}>
-                  {probing ? 'Reading video stream...' : 'Drop a video clip or click to browse'}
+                  {probing ? 'Reading video stream...' : 'Drop a video or click to browse'}
                 </div>
                 <div style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
                   MP4 · MOV · MKV · AVI · WEBM
@@ -267,17 +259,16 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
                       {probe.width}×{probe.height} → {targetDims[0]}×{targetDims[1]}
                     </span>
                   )}
-                  {probe.fps && <span className="rq-meta-badge">{formatFps(probe.fps)} fps (Source)</span>}
+                  {probe.fps && <span className="rq-meta-badge">{formatFps(probe.fps)} fps</span>}
                   {probe.codec && <span className="rq-meta-badge">{probe.codec}</span>}
                   <span className="rq-meta-badge">
-                    {(probe.sizeBytes / (1024 * 1024)).toFixed(1)} MB src
+                    {(probe.sizeBytes / (1024 * 1024)).toFixed(1)} MB
                   </span>
                 </div>
               </>
             )}
           </section>
 
-          {/* Separate Container: Output Folder + Start CTA */}
           <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
             <div
               style={{
@@ -319,7 +310,7 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
                 <button
                   type="button"
                   className="rq-btn-ghost"
-                  title="Open Encoder Output Folder"
+                  title="Open Folder"
                   onClick={() => void requiemApi.fs.openFolder(settings.encoderDir)}
                 >
                   <FolderOpen size={13} />
@@ -377,50 +368,35 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
                 </div>
               </div>
             )}
+
+            {!activeJob && latestCompleted?.status === 'completed' && latestCompleted.outputPath && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', paddingTop: '2px' }}>
+                <button
+                  type="button"
+                  className="rq-btn-ghost"
+                  onClick={() => void requiemApi.fs.revealFile(latestCompleted.outputPath!, latestCompleted.outputDir)}
+                >
+                  <FolderOpen size={13} />
+                  <span>Reveal Output</span>
+                </button>
+                {onSendToPatcher && (
+                  <button
+                    type="button"
+                    className="rq-btn-ghost"
+                    onClick={() => onSendToPatcher(latestCompleted.outputPath!)}
+                  >
+                    <ShieldCheck size={13} />
+                    <span>Send to Patcher</span>
+                  </button>
+                )}
+              </div>
+            )}
           </section>
         </div>
 
-        {/* Right Column: Platform Presets, 1080p/4K Resolution & Quality/Bitrate */}
-        <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-          {/* 1. Platform Presets */}
-          <div>
-            <div className="rq-card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>PRESET</span>
-              <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-secondary)' }}>
-                HANDBRAKE XW MATCH
-              </span>
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              {PRESETS.map((p) => {
-                const active = activePreset === p.value;
-                return (
-                  <button
-                    key={p.value}
-                    type="button"
-                    aria-pressed={active}
-                    className={`rq-model-item ${active ? 'active' : ''}`}
-                    onClick={() => applyPreset(p.value as 'xw_tt' | 'xw_ig')}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: '13.5px', fontWeight: 600 }}>{p.label}</div>
-                      <div
-                        style={{
-                          fontSize: '11.5px',
-                          color: active ? '#404040' : 'var(--ink-secondary)',
-                          marginTop: '3px',
-                        }}
-                      >
-                        {p.desc}
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* 2. Target Resolution */}
+        {/* Right Column: Clean Resolution & Bitrate Control */}
+        <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
+          {/* 1. Target Resolution */}
           <div>
             <div className="rq-card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span>RESOLUTION</span>
@@ -434,19 +410,16 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
               onChange={(resolution) => patchPrefs({ resolution })}
               variant="subtle"
             />
-            <div style={{ fontSize: '11.5px', color: 'var(--ink-muted)', marginTop: '6px' }}>
-              Preserves portrait (9:16), landscape (16:9), and square (1:1) aspect ratios automatically without upscaling.
-            </div>
           </div>
 
-          {/* 3. Rate Control (RF Constant Quality or Target Bitrate) */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+          {/* 2. Rate Control (RF 0..40 or Average Bitrate in kbps) */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
             <div className="rq-card-title" style={{ marginBottom: 0, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>QUALITY & BITRATE</span>
+              <span>RATE CONTROL</span>
               <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-secondary)' }}>
                 {activeRateMode === 'crf'
                   ? `RF ${activeCrf}`
-                  : `${activeBitrate} Mbps${estimatedMb ? ` (~${estimatedMb.toFixed(1)} MB)` : ''}`}
+                  : `${parsedKbps} kbps (${(parsedKbps / 1000).toFixed(1)} Mbps)${estimatedMb ? ` · ~${estimatedMb.toFixed(1)} MB` : ''}`}
               </span>
             </div>
 
@@ -458,90 +431,78 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
             />
 
             {activeRateMode === 'crf' ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '6px' }}>
-                  {CRF_CHIPS.map((rf) => (
-                    <button
-                      key={rf}
-                      type="button"
-                      aria-pressed={activeCrf === rf}
-                      className={`rq-chip ${activeCrf === rf ? 'active' : ''}`}
-                      onClick={() => patchPrefs({ crf: rf })}
-                    >
-                      RF {rf}
-                    </button>
-                  ))}
-                </div>
-                <input
-                  type="range"
-                  min={8}
-                  max={28}
-                  step={1}
-                  value={activeCrf}
-                  onChange={(e) => patchPrefs({ crf: Number(e.target.value) })}
-                  aria-label="Constant Quality RF"
-                  className="rq-slider"
-                />
-                <div style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>
-                  Lower RF = higher bitrate & sharper detail (12 for TikTok 1080p, 19 for compact 4K).
-                </div>
-              </div>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '6px' }}>
-                  {BITRATE_CHIPS.map((mbps) => (
-                    <button
-                      key={mbps}
-                      type="button"
-                      aria-pressed={activeBitrate === mbps}
-                      className={`rq-chip ${activeBitrate === mbps ? 'active' : ''}`}
-                      onClick={() => patchPrefs({ bitrateMbps: mbps })}
-                    >
-                      {mbps} Mbps
-                    </button>
-                  ))}
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', paddingTop: '2px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                   <input
                     type="range"
-                    min={4}
-                    max={120}
+                    min={0}
+                    max={40}
                     step={1}
-                    value={activeBitrate}
-                    onChange={(e) => patchPrefs({ bitrateMbps: Number(e.target.value) })}
-                    aria-label="Target Bitrate Mbps"
+                    value={activeCrf}
+                    onChange={(e) => patchPrefs({ crf: Number(e.target.value) })}
+                    aria-label="Constant Quality RF"
                     className="rq-slider"
                     style={{ flex: 1 }}
                   />
                   <input
                     type="number"
-                    min={2}
-                    max={200}
-                    value={activeBitrate}
+                    min={0}
+                    max={40}
+                    value={activeCrf}
                     onChange={(e) => {
                       const v = Number(e.target.value);
-                      if (Number.isFinite(v)) patchPrefs({ bitrateMbps: v });
+                      if (Number.isFinite(v)) {
+                        patchPrefs({ crf: Math.max(0, Math.min(40, Math.round(v))) });
+                      }
                     }}
                     className="rq-input mono"
-                    style={{ width: '82px', textAlign: 'right' }}
+                    style={{ width: '76px', textAlign: 'right' }}
                   />
+                </div>
+                <div
+                  className="mono"
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    fontSize: '11px',
+                    color: 'var(--ink-muted)',
+                  }}
+                >
+                  <span>0</span>
+                  <span>20</span>
+                  <span>40</span>
+                </div>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '2px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={kbpsDraft}
+                    onChange={(e) => {
+                      const cleaned = e.target.value.replace(/[^\d]/g, '');
+                      setKbpsDraft(cleaned);
+                      const parsed = parseInt(cleaned, 10);
+                      if (Number.isFinite(parsed) && parsed >= 250) {
+                        const clamped = Math.min(300000, parsed);
+                        patchPrefs({ bitrateKbps: clamped, bitrateMbps: clamped / 1000 });
+                      }
+                    }}
+                    onBlur={() => {
+                      setKbpsDraft(String(parsedKbps));
+                      patchPrefs({ bitrateKbps: parsedKbps, bitrateMbps: parsedKbps / 1000 });
+                    }}
+                    placeholder="9000"
+                    className="rq-input mono"
+                    style={{ flex: 1 }}
+                  />
+                  <span className="mono" style={{ fontSize: '12px', color: 'var(--ink-secondary)', flexShrink: 0 }}>
+                    kbps ({(parsedKbps / 1000).toFixed(1)} Mbps)
+                  </span>
                 </div>
               </div>
             )}
-          </div>
-
-          <div
-            style={{
-              backgroundColor: 'var(--bg-rail)',
-              borderRadius: 'var(--radius-control)',
-              padding: '10px 12px',
-              fontSize: '11.5px',
-              color: 'var(--ink-secondary)',
-              lineHeight: 1.45,
-            }}
-            className="mono"
-          >
-            H.264 x264 Medium · High@L5.2 · keyint=30 bframes=2 · BT.709 · Source FPS · 320k 48kHz AAC · Faststart
           </div>
         </section>
       </div>

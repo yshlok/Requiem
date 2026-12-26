@@ -5,6 +5,8 @@ import {
   Film,
   FolderOpen,
   FolderPlus,
+  Gauge,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -37,44 +39,31 @@ interface SvfiViewProps {
   incomingFilePath: string | null;
   onClearIncomingFile: () => void;
   activeJob: QueueJob | undefined;
+  latestCompleted?: QueueJob;
   queuedCount: number;
   onStartSvfi: (req: SvfiRequest, fileName: string) => void;
   onCancelSvfi: (id: string) => void;
+  onSendToEncoder?: (filePath: string) => void;
+  onSendToPatcher?: (filePath: string) => void;
   onNotify: (msg: string) => void;
 }
 
 const MODELS: Array<{ id: SvfiModelId; label: string; hint: string }> = [
-  {
-    id: 'rife-v4.26',
-    label: 'RIFE v4.26',
-    hint: 'Default · Best face & line stability with lower warp distortion',
-  },
-  {
-    id: 'rife-v4.26-heavy',
-    label: 'RIFE v4.26 Heavy',
-    hint: 'Heavyweight Flow · Higher precision on rapid camera twirls & pans',
-  },
-  {
-    id: 'rife-v4.22',
-    label: 'RIFE v4.22',
-    hint: 'Classic Flagship · Snappy in-between motion on fast edits',
-  },
-  {
-    id: 'rife-v4.13',
-    label: 'RIFE v4.13',
-    hint: 'Anime Sharp · Crisp cel-shaded edges on 2D animation',
-  },
+  { id: 'rife-v4.26', label: 'RIFE v4.26', hint: 'Default' },
+  { id: 'rife-v4.26-heavy', label: 'RIFE v4.26 Heavy', hint: 'Heavyweight' },
+  { id: 'rife-v4.22', label: 'RIFE v4.22', hint: 'Fast motion' },
+  { id: 'rife-v4.13', label: 'RIFE v4.13', hint: 'Anime sharp' },
 ];
 
 const FACTORS: SvfiFactor[] = [2, 4, 8, 10, 12];
 
 const ENCODERS: Array<{ value: SvfiEncoder; label: string; ext: string; hint: string }> = [
-  { value: 'h264_hw', label: 'H.264', ext: 'mp4', hint: 'MP4 High Profile (NVENC constqp 4) · Explorer Thumbnails + AE + Media Player' },
-  { value: 'hevc_hw', label: 'HEVC', ext: 'mp4', hint: 'Compact High-FPS MP4 · Hardware NVENC constqp 4' },
-  { value: 'avi_lossless', label: 'AVI', ext: 'avi', hint: 'Lossless RGB (UtVideo) · Direct After Effects / Premiere' },
-  { value: 'prores_422_hq', label: 'ProRes', ext: 'mov', hint: 'Apple ProRes 422 HQ 10-bit · Editing Master MOV' },
-  { value: 'mov', label: 'MOV', ext: 'mov', hint: 'QuickTime High-Profile (constqp 4) · Explorer Thumbnails + AE' },
-  { value: 'png_seq', label: 'PNG Seq', ext: 'png', hint: 'Lossless Frame Sequence Folder (%08d.png)' },
+  { value: 'h264_hw', label: 'H.264', ext: 'mp4', hint: 'MP4 · NVENC' },
+  { value: 'hevc_hw', label: 'HEVC', ext: 'mp4', hint: 'MP4 · H.265' },
+  { value: 'avi_lossless', label: 'AVI', ext: 'avi', hint: 'Lossless UtVideo' },
+  { value: 'prores_422_hq', label: 'ProRes', ext: 'mov', hint: 'ProRes 422 HQ' },
+  { value: 'mov', label: 'MOV', ext: 'mov', hint: 'QuickTime H.264' },
+  { value: 'png_seq', label: 'PNG Seq', ext: 'png', hint: 'PNG sequence' },
 ];
 
 const FLOW_SCALES: Array<{ value: SvfiFlowScale; label: string }> = [
@@ -146,9 +135,12 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
   incomingFilePath,
   onClearIncomingFile,
   activeJob,
+  latestCompleted,
   queuedCount,
   onStartSvfi,
   onCancelSvfi,
+  onSendToEncoder,
+  onSendToPatcher,
   onNotify,
 }) => {
   const prefs = settings.uiPreferences.svfi;
@@ -361,15 +353,13 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
       <div className="rq-page-header" style={{ flexWrap: 'wrap' }}>
         <div>
           <h1 className="rq-page-title">Interpolation</h1>
-          <p className="rq-page-subtitle">
-            {modelInfo.label} · Original-Quality Optical Flow Interpolation
-          </p>
+          <p className="rq-page-subtitle">Frame interpolation · {modelInfo.label}</p>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           {queuedCount > 0 && <span className="rq-meta-badge">{queuedCount} queued</span>}
           <span className="rq-meta-badge">
-            {engineStatus?.rifeReady ? 'RIFE Vulkan Ready' : 'Engine Offline'}
+            {engineStatus?.rifeReady ? 'Engine Ready' : 'Engine Offline'}
           </span>
         </div>
       </div>
@@ -709,6 +699,39 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                 </div>
               </div>
             )}
+
+            {!activeJob && latestCompleted?.status === 'completed' && latestCompleted.outputPath && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', paddingTop: '2px' }}>
+                <button
+                  type="button"
+                  className="rq-btn-ghost"
+                  onClick={() => void requiemApi.fs.revealFile(latestCompleted.outputPath!, latestCompleted.outputDir)}
+                >
+                  <FolderOpen size={13} />
+                  <span>Reveal Output</span>
+                </button>
+                {onSendToEncoder && (
+                  <button
+                    type="button"
+                    className="rq-btn-ghost"
+                    onClick={() => onSendToEncoder(latestCompleted.outputPath!)}
+                  >
+                    <Gauge size={13} />
+                    <span>Encode</span>
+                  </button>
+                )}
+                {onSendToPatcher && (
+                  <button
+                    type="button"
+                    className="rq-btn-ghost"
+                    onClick={() => onSendToPatcher(latestCompleted.outputPath!)}
+                  >
+                    <ShieldCheck size={13} />
+                    <span>Patch</span>
+                  </button>
+                )}
+              </div>
+            )}
           </section>
         </div>
 
@@ -856,7 +879,7 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
               <div>
                 <div style={{ fontSize: '13px', fontWeight: 500 }}>Remove Captions & Text</div>
                 <div style={{ fontSize: '11.5px', color: 'var(--ink-muted)' }}>
-                  Auto-detect subtitles, UIDs & corner watermarks before RIFE
+                  Auto-remove text overlays before interpolation
                 </div>
               </div>
               <ToggleSwitch

@@ -1,8 +1,12 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
+import queue
+import subprocess
 import sys
+import threading
 from typing import Dict, List, Optional, Set, Tuple
 import urllib.request
 import zipfile
@@ -40,33 +44,35 @@ def warp(ten_input: torch.Tensor, ten_flow: torch.Tensor) -> torch.Tensor:
     if grid_base is None:
         h, w = ten_flow.shape[2], ten_flow.shape[3]
         ten_h = (
-            torch.linspace(-1.0, 1.0, w, device=ten_flow.device, dtype=ten_flow.dtype)
+            torch.linspace(-1.0, 1.0, w, device=ten_flow.device, dtype=torch.float32)
             .view(1, 1, 1, w)
             .expand(ten_flow.shape[0], -1, h, -1)
         )
         ten_v = (
-            torch.linspace(-1.0, 1.0, h, device=ten_flow.device, dtype=ten_flow.dtype)
+            torch.linspace(-1.0, 1.0, h, device=ten_flow.device, dtype=torch.float32)
             .view(1, 1, h, 1)
             .expand(ten_flow.shape[0], -1, -1, w)
         )
         grid_base = torch.cat([ten_h, ten_v], 1)
         _BACKWARP_GRID[k] = grid_base
 
+    # Keep normalized grid arithmetic and grid_sample strictly in FP32 to prevent FP16 edge jitter
+    flow_f = ten_flow.float()
     flow_norm = torch.cat(
         [
-            ten_flow[:, 0:1, :, :] / ((ten_input.shape[3] - 1.0) / 2.0),
-            ten_flow[:, 1:2, :, :] / ((ten_input.shape[2] - 1.0) / 2.0),
+            flow_f[:, 0:1, :, :] / max(1.0, (ten_input.shape[3] - 1.0) / 2.0),
+            flow_f[:, 1:2, :, :] / max(1.0, (ten_input.shape[2] - 1.0) / 2.0),
         ],
         1,
     )
     g = (grid_base + flow_norm).permute(0, 2, 3, 1)
     return F.grid_sample(
-        input=ten_input,
+        input=ten_input.float(),
         grid=g,
         mode="bilinear",
         padding_mode="border",
         align_corners=True,
-    )
+    ).to(ten_input.dtype)
 
 
 def conv(
@@ -177,30 +183,31 @@ class IFNet(nn.Module):
         t_tensor = t_vals.expand(b, 1, h, w)
 
         warped0, warped1 = img0_b, img1_b
-        flow = None
+        flow_f32: Optional[torch.Tensor] = None
         mask = None
         feat = None
         blocks = (self.block0, self.block1, self.block2, self.block3, self.block4)
         for i, blk in enumerate(blocks):
-            if flow is None:
-                flow, mask, feat = blk(
+            if flow_f32 is None:
+                fd, mask, feat = blk(
                     torch.cat((img0_b, img1_b, f0_b, f1_b, t_tensor), 1),
                     None,
                     scale=scale_list[i],
                 )
+                flow_f32 = fd.float()
             else:
-                wf0 = warp(f0_b, flow[:, :2])
-                wf1 = warp(f1_b, flow[:, 2:4])
+                wf0 = warp(f0_b, flow_f32[:, :2])
+                wf1 = warp(f1_b, flow_f32[:, 2:4])
                 fd, mask, feat = blk(
                     torch.cat((warped0, warped1, wf0, wf1, t_tensor, mask, feat), 1),
-                    flow,
+                    flow_f32.to(img0_b.dtype),
                     scale=scale_list[i],
                 )
-                flow = flow + fd
-            warped0 = warp(img0_b, flow[:, :2])
-            warped1 = warp(img1_b, flow[:, 2:4])
-        m = torch.sigmoid(mask)
-        return (warped0 * m + warped1 * (1.0 - m)).clamp(0.0, 1.0)
+                flow_f32 = flow_f32 + fd.float()
+            warped0 = warp(img0_b, flow_f32[:, :2])
+            warped1 = warp(img1_b, flow_f32[:, 2:4])
+        m = torch.sigmoid(mask.float())
+        return (warped0.float() * m + warped1.float() * (1.0 - m)).clamp(0.0, 1.0)
 
 
 def resolve_or_download_rife(model_name: str) -> Optional[Path]:
@@ -243,7 +250,7 @@ def resolve_or_download_rife(model_name: str) -> Optional[Path]:
     return None
 
 
-def load_rife_model(pkl_path: Path, device: torch.device, use_fp16: bool) -> IFNet:
+def load_rife_model(pkl_path: Path, device: torch.device, compute_dtype: Optional[torch.dtype]) -> IFNet:
     sd = torch.load(str(pkl_path), map_location="cpu")
     clean = {k.replace("module.", ""): v for k, v in sd.items()}
     in_b0 = int(clean["block0.conv0.0.0.weight"].shape[1]) if "block0.conv0.0.0.weight" in clean else 15
@@ -251,8 +258,8 @@ def load_rife_model(pkl_path: Path, device: torch.device, use_fp16: bool) -> IFN
     net = IFNet(head_ch=head_ch)
     net.load_state_dict(clean, strict=False)
     net.eval().to(device)
-    if use_fp16:
-        net.half()
+    if compute_dtype is not None:
+        net.to(dtype=compute_dtype)
     return net
 
 
@@ -280,22 +287,39 @@ def load_png(path: Path) -> Tuple[np.ndarray, bool]:
     return np.ascontiguousarray(img.astype(np.float32) / scale), is_16
 
 
-def save_png(args: Tuple[Path, np.ndarray, bool]) -> None:
-    dst, arr_rgb, is_16 = args
-    if is_16:
-        out = np.clip(arr_rgb * 65535.0 + 0.5, 0, 65535).astype(np.uint16)
-    else:
-        out = np.clip(arr_rgb * 255.0 + 0.5, 0, 255).astype(np.uint8)
-    bgr = cv2.cvtColor(out, cv2.COLOR_RGB2BGR)
-    if not cv2.imwrite(str(dst), bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
-        raise RuntimeError(f"Failed to write frame: {dst}")
+def compute_cut_flag(
+    prev_u8: Optional[np.ndarray],
+    cur_u8: np.ndarray,
+    sensitivity: str,
+) -> bool:
+    if prev_u8 is None:
+        return False
+    p = cv2.resize(prev_u8, (64, 40), interpolation=cv2.INTER_AREA)
+    c = cv2.resize(cur_u8, (64, 40), interpolation=cv2.INTER_AREA)
+    diff = np.abs(c.astype(np.int16) - p.astype(np.int16))
+    mad = float(diff.mean())
+    px_sum = diff.sum(axis=2)
+    changed_ratio = float((px_sum > 75).mean())
+
+    p_bin = ((p[:, :, 0] >> 6).astype(np.int32) << 4) | ((p[:, :, 1] >> 6).astype(np.int32) << 2) | (p[:, :, 2] >> 6).astype(np.int32)
+    c_bin = ((c[:, :, 0] >> 6).astype(np.int32) << 4) | ((c[:, :, 1] >> 6).astype(np.int32) << 2) | (c[:, :, 2] >> 6).astype(np.int32)
+    h0 = np.bincount(p_bin.ravel(), minlength=64).astype(np.float64) / (64.0 * 40.0)
+    h1 = np.bincount(c_bin.ravel(), minlength=64).astype(np.float64) / (64.0 * 40.0)
+    hist_diff = 0.5 * float(np.abs(h1 - h0).sum())
+
+    if sensitivity == "strict":
+        return (mad >= 54.0 and changed_ratio >= 0.74 and hist_diff >= 0.34) or (mad >= 80.0 and changed_ratio >= 0.86)
+    if sensitivity == "relaxed":
+        return (mad >= 88.0 and changed_ratio >= 0.92 and hist_diff >= 0.52) or (mad >= 112.0 and changed_ratio >= 0.96)
+    return (mad >= 70.0 and changed_ratio >= 0.85 and hist_diff >= 0.42) or (mad >= 95.0 and changed_ratio >= 0.92)
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Requiem Exact-Timestep CUDA RIFE + Enhance Worker")
-    p.add_argument("--input-dir", required=True)
+    p.add_argument("--input-dir", default="", help="Input PNG folder (for caption removal / PNG seq / 16-bit)")
     p.add_argument("--output-dir", default="", help="Optional PNG output directory (for PNG Seq)")
     p.add_argument("--raw-out", default="", help="Optional fast rgb24 rawvideo output file path")
+    p.add_argument("--pipe-config", default="", help="JSON config for zero-temp-disk FFmpeg decode -> RIFE -> FFmpeg encode")
     p.add_argument("--model", default="rife-v4.26")
     p.add_argument("--factor", type=int, default=4)
     p.add_argument("--scale", type=float, default=1.0)
@@ -307,8 +331,279 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def _create_no_window_flags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+
+
+def run_streaming_pipe(args: argparse.Namespace) -> int:
+    with open(args.pipe_config, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+
+    ffmpeg_bin: str = cfg["ffmpegBin"]
+    decode_args: List[str] = cfg["decodeArgs"]
+    encode_args: List[str] = cfg["encodeArgs"]
+    width: int = int(cfg["width"])
+    height: int = int(cfg["height"])
+    factor: int = max(2, int(cfg.get("factor", args.factor)))
+    est_source: int = max(2, int(cfg.get("estimatedSourceFrames", 60)))
+    scene_guard: bool = bool(cfg.get("sceneGuard", True))
+    scene_sens: str = str(cfg.get("sceneSensitivity", "balanced"))
+    drop_final: bool = bool(cfg.get("dropFinalAnchor", args.drop_final_anchor))
+
+    pkl_path = resolve_or_download_rife(args.model)
+    if pkl_path is None:
+        return 2
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    compute_dtype: Optional[torch.dtype] = None
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
+    net = load_rife_model(pkl_path, device, compute_dtype)
+
+    proteus = None
+    enh_fallback = None
+    if args.enhance:
+        enh_weights = resolve_enhance_model("")
+        if enh_weights is not None:
+            proteus = load_proteus_model(enh_weights, device, use_fp16=(compute_dtype == torch.float16))
+            if compute_dtype is not None:
+                proteus.to(dtype=compute_dtype)
+        else:
+            enh_fallback = PerceptualFallbackRestorer(device)
+
+    scale = max(0.25, min(2.0, float(args.scale)))
+    pad_mult = max(64, int(round(64.0 / scale)))
+    scale_list = [16.0 / scale, 8.0 / scale, 4.0 / scale, 2.0 / scale, 1.0 / scale]
+
+    total_est_out = max(1, (est_source - 1) * factor + (0 if drop_final else 1))
+    gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
+    enh_tag = " + OpenProteus" if args.enhance else ""
+    print(
+        f"[PROGRESS] 3|RIFE {args.model}{enh_tag}|{gpu_name} · scale={scale:g} · live pipe",
+        flush=True,
+    )
+
+    frame_bytes = width * height * 3
+    flags = _create_no_window_flags()
+
+    dec_proc = subprocess.Popen(
+        [ffmpeg_bin, "-v", "error", *decode_args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=frame_bytes * 2,
+        creationflags=flags,
+    )
+    enc_proc = subprocess.Popen(
+        [ffmpeg_bin, "-v", "error", *encode_args],
+        stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=frame_bytes * 2,
+        creationflags=flags,
+    )
+
+    read_q: "queue.Queue[Optional[np.ndarray]]" = queue.Queue(maxsize=6)
+    write_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=12)
+    reader_err: List[str] = []
+    writer_err: List[str] = []
+
+    def _read_exact(pipe_obj, n: int) -> Optional[bytes]:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = pipe_obj.read(n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def reader_loop() -> None:
+        try:
+            assert dec_proc.stdout is not None
+            while True:
+                buf = _read_exact(dec_proc.stdout, frame_bytes)
+                if buf is None:
+                    break
+                arr = np.frombuffer(buf, dtype=np.uint8).reshape((height, width, 3)).copy()
+                read_q.put(arr)
+        except Exception as exc:
+            reader_err.append(str(exc))
+        finally:
+            read_q.put(None)
+
+    def writer_loop() -> None:
+        try:
+            assert enc_proc.stdin is not None
+            while True:
+                chunk = write_q.get()
+                if chunk is None:
+                    break
+                enc_proc.stdin.write(chunk)
+        except Exception as exc:
+            writer_err.append(str(exc))
+        finally:
+            try:
+                if enc_proc.stdin:
+                    enc_proc.stdin.close()
+            except Exception:
+                pass
+
+    t_read = threading.Thread(target=reader_loop, daemon=True)
+    t_write = threading.Thread(target=writer_loop, daemon=True)
+    t_read.start()
+    t_write.start()
+
+    def prepare_gpu_frame_u8(arr_u8: np.ndarray) -> Tuple[bytes, torch.Tensor, torch.Tensor]:
+        t_raw = torch.from_numpy(arr_u8).to(device, non_blocking=(device.type == "cuda"))
+        t_raw = t_raw.permute(2, 0, 1).unsqueeze(0).float().div_(255.0)
+        with torch.inference_mode():
+            if proteus is not None:
+                p_dtype = compute_dtype if compute_dtype is not None else torch.float32
+                t_w = t_raw.to(dtype=p_dtype)
+                if device.type == "cuda":
+                    t_w = t_w.to(memory_format=torch.channels_last)
+                t_enh = infer_2x_then_1x(proteus, t_w).float()
+                t_clean = torch.lerp(t_raw, t_enh, 0.72)
+                anchor_bytes = (
+                    (t_clean.clamp(0.0, 1.0) * 255.0 + 0.5)
+                    .to(torch.uint8)
+                    .squeeze(0)
+                    .permute(1, 2, 0)
+                    .contiguous()
+                    .cpu()
+                    .numpy()
+                    .tobytes()
+                )
+            elif enh_fallback is not None:
+                t_clean = enh_fallback.process_batch(t_raw)
+                anchor_bytes = (
+                    (t_clean.clamp(0.0, 1.0) * 255.0 + 0.5)
+                    .to(torch.uint8)
+                    .squeeze(0)
+                    .permute(1, 2, 0)
+                    .contiguous()
+                    .cpu()
+                    .numpy()
+                    .tobytes()
+                )
+            else:
+                t_clean = t_raw
+                anchor_bytes = arr_u8.tobytes()
+
+            t_rife = t_clean.to(dtype=compute_dtype) if compute_dtype is not None else t_clean
+            t_pad, _, _ = pad_to_multiple(t_rife, pad_mult)
+            feat = net.encode(t_pad)
+        return anchor_bytes, t_pad, feat
+
+    written = 0
+    src_count = 0
+    step_batch_cap = 3 if (height * width > 2000 * 1150) else 6
+    ts_list = [float(s) / float(factor) for s in range(1, factor)]
+
+    try:
+        prev_u8 = read_q.get()
+        if prev_u8 is None:
+            raise RuntimeError("Decoder produced 0 video frames.")
+        src_count = 1
+        prev_bytes, prev_t, prev_f = prepare_gpu_frame_u8(prev_u8)
+
+        while True:
+            cur_u8 = read_q.get()
+            if cur_u8 is None:
+                break
+            src_count += 1
+            cur_bytes, cur_t, cur_f = prepare_gpu_frame_u8(cur_u8)
+
+            write_q.put(prev_bytes)
+            written += 1
+
+            is_cut = scene_guard and compute_cut_flag(prev_u8, cur_u8, scene_sens)
+            if is_cut:
+                for _ in range(1, factor):
+                    write_q.put(prev_bytes)
+                    written += 1
+            else:
+                with torch.inference_mode():
+                    for chunk_start in range(0, len(ts_list), step_batch_cap):
+                        sub_ts = ts_list[chunk_start : chunk_start + step_batch_cap]
+                        preds = net.infer_pair_batch(prev_t, cur_t, prev_f, cur_f, sub_ts, scale_list)
+                        if args.tta:
+                            rev_ts = [1.0 - t for t in sub_ts]
+                            preds_rev = net.infer_pair_batch(cur_t, prev_t, cur_f, prev_f, rev_ts, scale_list)
+                            preds = 0.5 * (preds + preds_rev)
+                        preds = preds[:, :, :height, :width]
+                        batch_np = (
+                            (preds.clamp(0.0, 1.0) * 255.0 + 0.5)
+                            .to(torch.uint8)
+                            .permute(0, 2, 3, 1)
+                            .contiguous()
+                            .cpu()
+                            .numpy()
+                        )
+                        for b_idx in range(batch_np.shape[0]):
+                            write_q.put(batch_np[b_idx].tobytes())
+                            written += 1
+
+            if writer_err:
+                raise RuntimeError(f"FFmpeg encoder pipe error: {writer_err[0]}")
+
+            pct = 3.0 + min(95.0, (written * 95.0) / max(1, total_est_out))
+            print(
+                f"[PROGRESS] {pct:.1f}|Interpolating ({written} frames)|Frame {written}/{total_est_out}",
+                flush=True,
+            )
+
+            prev_u8, prev_bytes, prev_t, prev_f = cur_u8, cur_bytes, cur_t, cur_f
+
+        if src_count < 2:
+            raise RuntimeError("Source video has fewer than 2 frames to interpolate.")
+
+        if not drop_final:
+            write_q.put(prev_bytes)
+            written += 1
+
+        write_q.put(None)
+        t_read.join(timeout=10)
+        t_write.join()
+    finally:
+        try:
+            write_q.put(None)
+        except Exception:
+            pass
+        if dec_proc.poll() is None:
+            dec_proc.terminate()
+        dec_rc = dec_proc.wait()
+        enc_rc = enc_proc.wait()
+
+    if reader_err:
+        raise RuntimeError(reader_err[0])
+    if writer_err:
+        raise RuntimeError(writer_err[0])
+    if dec_rc != 0:
+        err_d = (dec_proc.stderr.read().decode("utf-8", errors="replace") if dec_proc.stderr else "").strip()
+        raise RuntimeError(err_d or "FFmpeg decode failed during streaming RIFE.")
+    if enc_rc != 0:
+        err_e = (enc_proc.stderr.read().decode("utf-8", errors="replace") if enc_proc.stderr else "").strip()
+        raise RuntimeError(err_e or "FFmpeg encode failed during streaming RIFE.")
+
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    print(
+        f"[PROGRESS] 100|RIFE Complete|Streamed & encoded {written} CFR frames",
+        flush=True,
+    )
+    return 0
+
+
 def main() -> int:
     args = parse_args()
+    if args.pipe_config:
+        return run_streaming_pipe(args)
+
+    if not args.input_dir:
+        raise RuntimeError("Specify --input-dir or --pipe-config")
+
     in_dir = Path(args.input_dir)
     out_dir = Path(args.output_dir) if args.output_dir else None
     raw_out_path = Path(args.raw_out) if args.raw_out else None
@@ -328,18 +623,21 @@ def main() -> int:
         return 2
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_fp16 = device.type == "cuda"
-    if use_fp16:
+    compute_dtype: Optional[torch.dtype] = None
+    if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
+        compute_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
-    net = load_rife_model(pkl_path, device, use_fp16)
+    net = load_rife_model(pkl_path, device, compute_dtype)
 
     proteus = None
     enh_fallback = None
     if args.enhance:
         enh_weights = resolve_enhance_model("")
         if enh_weights is not None:
-            proteus = load_proteus_model(enh_weights, device, use_fp16)
+            proteus = load_proteus_model(enh_weights, device, use_fp16=(compute_dtype == torch.float16))
+            if compute_dtype is not None:
+                proteus.to(dtype=compute_dtype)
         else:
             enh_fallback = PerceptualFallbackRestorer(device)
 
@@ -409,12 +707,12 @@ def main() -> int:
                     t_raw = t_raw.to(device, non_blocking=True)
                 with torch.inference_mode():
                     if proteus is not None:
-                        t_w = t_raw.half() if use_fp16 else t_raw
+                        p_dtype = compute_dtype if compute_dtype is not None else torch.float32
+                        t_w = t_raw.to(dtype=p_dtype)
                         if device.type == "cuda":
                             t_w = t_w.to(memory_format=torch.channels_last)
                         t_enh = infer_2x_then_1x(proteus, t_w).float()
-                        # Gentle 0.42 restoration preserves fine anime/CG textures without plastic smoothing
-                        t_clean = torch.lerp(t_raw, t_enh, 0.42)
+                        t_clean = torch.lerp(t_raw, t_enh, 0.72)
                         if not is_16 and raw_fh is not None:
                             arr_out = (t_clean.clamp(0.0, 1.0) * 255.0 + 0.5).to(torch.uint8).squeeze(0).permute(1, 2, 0).contiguous().cpu().numpy()
                         else:
@@ -429,7 +727,7 @@ def main() -> int:
                         t_clean = t_raw
                         arr_out = arr_rgb
 
-                    t_rife = t_clean.half() if use_fp16 else t_clean
+                    t_rife = t_clean.to(dtype=compute_dtype) if compute_dtype is not None else t_clean
                     t_pad, orig_h, orig_w = pad_to_multiple(t_rife, pad_mult)
                     feat = net.encode(t_pad)
                 return arr_out, t_pad, feat, orig_h, orig_w

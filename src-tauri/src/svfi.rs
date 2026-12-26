@@ -286,6 +286,151 @@ struct FrameScanMetrics {
     is_cut: bool,
 }
 
+fn build_svfi_encoder_attempts(
+    encoder_choice: &str,
+    ten_bit: bool,
+    is_16bit: bool,
+) -> Vec<(&'static str, Vec<String>)> {
+    let mut list: Vec<(&'static str, Vec<String>)> = Vec::new();
+    let pix_hevc_nv = if ten_bit { "p010le" } else { "yuv420p" };
+    let prof_hevc = if ten_bit { "main10" } else { "main" };
+    let pix_x265 = if ten_bit { "yuv420p10le" } else { "yuv420p" };
+
+    match encoder_choice {
+        "hevc_hw" => {
+            list.push(("hevc_nvenc", vec![
+                "-c:v".into(), "hevc_nvenc".into(), "-profile:v".into(), prof_hevc.into(),
+                "-pix_fmt".into(), pix_hevc_nv.into(), "-preset".into(), "p7".into(),
+                "-tune".into(), "hq".into(), "-rc".into(), "constqp".into(), "-qp".into(), "4".into(),
+                "-tag:v".into(), "hvc1".into(),
+            ]));
+            list.push(("hevc_amf", vec![
+                "-c:v".into(), "hevc_amf".into(), "-quality".into(), "quality".into(),
+                "-rc".into(), "cqp".into(), "-qp_i".into(), "4".into(), "-qp_p".into(), "4".into(),
+                "-pix_fmt".into(), "yuv420p".into(), "-tag:v".into(), "hvc1".into(),
+            ]));
+            list.push(("hevc_qsv", vec![
+                "-c:v".into(), "hevc_qsv".into(), "-global_quality".into(), "6".into(),
+                "-pix_fmt".into(), "nv12".into(), "-tag:v".into(), "hvc1".into(),
+            ]));
+            list.push(("libx265", vec![
+                "-c:v".into(), "libx265".into(), "-profile:v".into(), prof_hevc.into(),
+                "-pix_fmt".into(), pix_x265.into(), "-preset".into(), "fast".into(),
+                "-crf".into(), "6".into(), "-tag:v".into(), "hvc1".into(),
+            ]));
+        }
+        "avi_lossless" => {
+            list.push(("utvideo", vec![
+                "-c:v".into(), "utvideo".into(), "-pix_fmt".into(), "rgb24".into(),
+            ]));
+            list.push(("ffv1", vec![
+                "-c:v".into(), "ffv1".into(), "-level".into(), "3".into(),
+                "-coder".into(), "1".into(), "-context".into(), "1".into(),
+                "-g".into(), "1".into(), "-pix_fmt".into(), "rgb24".into(),
+            ]));
+        }
+        "prores_422_hq" => {
+            list.push(("prores_ks", vec![
+                "-c:v".into(), "prores_ks".into(), "-profile:v".into(), "3".into(),
+                "-pix_fmt".into(), "yuv422p10le".into(),
+                "-colorspace".into(), "bt709".into(),
+                "-color_primaries".into(), "bt709".into(),
+                "-color_trc".into(), "bt709".into(),
+                "-color_range".into(), "tv".into(),
+            ]));
+        }
+        "mov" | "lossless_rgb" => {
+            list.push(("h264_nvenc", vec![
+                "-c:v".into(), "h264_nvenc".into(), "-profile:v".into(), "high".into(),
+                "-pix_fmt".into(), "yuv420p".into(),
+                "-preset".into(), "p7".into(), "-tune".into(), "hq".into(),
+                "-rc".into(), "constqp".into(), "-qp".into(), "4".into(),
+            ]));
+            list.push(("libx264", vec![
+                "-c:v".into(), "libx264".into(), "-profile:v".into(), "high".into(),
+                "-preset".into(), "slow".into(),
+                "-crf".into(), "6".into(), "-pix_fmt".into(), "yuv420p".into(),
+            ]));
+        }
+        "png_seq" => {
+            let pfmt = if ten_bit || is_16bit { "rgb48be" } else { "rgb24" };
+            list.push(("png", vec![
+                "-c:v".into(), "png".into(), "-pix_fmt".into(), pfmt.into(),
+                "-compression_level".into(), "3".into(),
+            ]));
+        }
+        _ => {
+            list.push(("h264_nvenc", vec![
+                "-c:v".into(), "h264_nvenc".into(), "-profile:v".into(), "high".into(),
+                "-pix_fmt".into(), "yuv420p".into(),
+                "-preset".into(), "p7".into(), "-tune".into(), "hq".into(),
+                "-rc".into(), "constqp".into(), "-qp".into(), "4".into(),
+            ]));
+            list.push(("libx264", vec![
+                "-c:v".into(), "libx264".into(), "-profile:v".into(), "high".into(),
+                "-preset".into(), "slow".into(),
+                "-crf".into(), "6".into(), "-pix_fmt".into(), "yuv420p".into(),
+            ]));
+        }
+    }
+    list
+}
+
+async fn check_source_high_bitdepth(ffprobe: Option<&Path>, input_path: &str) -> bool {
+    let Some(fp) = ffprobe else { return false; };
+    let out = Command::new(fp)
+        .args([
+            "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=pix_fmt",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            input_path,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .await;
+    if let Ok(o) = out {
+        let p = String::from_utf8_lossy(&o.stdout).to_lowercase();
+        return p.contains("10") || p.contains("12") || p.contains("16") || p.contains("48");
+    }
+    false
+}
+
+async fn probe_working_encoder(
+    ffmpeg: &Path,
+    width: u32,
+    height: u32,
+    attempts: Vec<(&'static str, Vec<String>)>,
+) -> Option<(&'static str, Vec<String>)> {
+    let test_w = width.max(16).div_ceil(2) * 2;
+    let test_h = height.max(16).div_ceil(2) * 2;
+    for (name, v_args) in attempts {
+        let mut args = vec![
+            "-y".into(),
+            "-v".into(),
+            "error".into(),
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            format!("color=c=black:s={test_w}x{test_h}:r=25:d=0.04"),
+            "-frames:v".into(),
+            "1".into(),
+        ];
+        args.extend(v_args.clone());
+        args.extend(["-f".into(), "null".into(), "-".into()]);
+        let ok = Command::new(ffmpeg)
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            return Some((name, v_args));
+        }
+    }
+    None
+}
+
 async fn scan_frames_64x40(
     job_id: &str,
     ffmpeg: &Path,
@@ -705,23 +850,24 @@ where
         _ => width > 1920 || height > 1080,
     };
 
-    // 1. Frame Extraction (with fast PTS packet seek when firstFrame >= 240)
-    emit(make_event(
-        &req.id,
-        "running",
-        Some(5.0),
-        Some("Extracting frames"),
-        Some(format!(
-            "Extracting lossless RGB PNG frames ({src_fps:.3} fps -> {factor}x)..."
-        )),
-    ));
+    let (ext, is_seq) = match req.encoder.as_str() {
+        "prores_422_hq" | "mov" | "prores_4444_xq" | "lossless_rgb" => ("mov", false),
+        "avi_lossless" => ("avi", false),
+        "png_seq" => ("png", true),
+        "jpg_seq" => ("jpg", true),
+        _ => ("mp4", false),
+    };
+
+    let clip_stem = sanitize_filename(&req.clip_name);
+    let fps_str = format_fps_label(target_fps);
+    let file_stem = format!("{clip_stem}-{factor}x-SVFI-{fps_str}fps");
 
     let mut trim_lookahead_used = false;
     let mut trim_target_count: usize = 0;
     let mut trim_start_sec_for_audio: f64 = 0.0;
     let mut trim_span_for_audio: f64 = 0.0;
 
-    let mut ext_args: Vec<String> = Vec::new();
+    let mut dec_in_args: Vec<String> = Vec::new();
     let input_ext = Path::new(&req.input_path)
         .extension()
         .and_then(|s| s.to_str())
@@ -753,36 +899,268 @@ where
                 Some(6.0),
                 Some("Fast PTS seek"),
                 Some(format!(
-                    "Running fast packet PTS seek to frame {first_frame}..."
+                    "Seeking directly to frame {first_frame}..."
                 )),
             ));
             if let Some(rel_sec) =
                 fast_pts_seek_seconds(&req.id, &ffmpeg, &req.input_path, first_frame, count).await
             {
-                ext_args.extend(["-ss".into(), format!("{rel_sec:.6}")]);
-                ext_args.extend(["-i".into(), req.input_path.clone()]);
-                ext_args.extend(["-frames:v".into(), (count + 1).to_string()]);
+                dec_in_args.extend(["-ss".into(), format!("{rel_sec:.6}")]);
+                dec_in_args.extend(["-i".into(), req.input_path.clone()]);
+                dec_in_args.extend(["-frames:v".into(), (count + 1).to_string()]);
                 trim_lookahead_used = true;
             } else {
-                ext_args.extend(["-ss".into(), format!("{s_sec:.6}")]);
-                ext_args.extend(["-i".into(), req.input_path.clone()]);
-                ext_args.extend(["-frames:v".into(), (count + 1).to_string()]);
+                dec_in_args.extend(["-ss".into(), format!("{s_sec:.6}")]);
+                dec_in_args.extend(["-i".into(), req.input_path.clone()]);
+                dec_in_args.extend(["-frames:v".into(), (count + 1).to_string()]);
                 trim_lookahead_used = true;
             }
         } else {
             if s_sec > 0.0 {
-                ext_args.extend(["-ss".into(), format!("{s_sec:.6}")]);
+                dec_in_args.extend(["-ss".into(), format!("{s_sec:.6}")]);
             }
-            ext_args.extend(["-i".into(), req.input_path.clone()]);
-            ext_args.extend(["-frames:v".into(), (count + 1).to_string()]);
+            dec_in_args.extend(["-i".into(), req.input_path.clone()]);
+            dec_in_args.extend(["-frames:v".into(), (count + 1).to_string()]);
             trim_lookahead_used = true;
         }
     } else {
-        ext_args.extend(["-i".into(), req.input_path.clone()]);
+        dec_in_args.extend(["-i".into(), req.input_path.clone()]);
     }
 
     let use_enhance = req.detail_enhance || req.deblock || req.cas_sharpen;
-    // Always extract crisp lossless frames with spline chroma upsampling (never pre-blur source frames!)
+    let src_is_high_bit = check_source_high_bitdepth(bins.ffprobe.as_deref(), &req.input_path).await;
+    let can_stream_pipe = can_try_cuda_rife
+        && !req.remove_captions
+        && !is_seq
+        && !req.dedup_enabled
+        && !req.ten_bit
+        && !src_is_high_bit;
+
+    if can_stream_pipe {
+        if let Some(python) = bins.python.clone() {
+            let even_w = width.max(2).div_ceil(2) * 2;
+            let even_h = height.max(2).div_ceil(2) * 2;
+            let attempts = build_svfi_encoder_attempts(&req.encoder, false, false);
+            if let Some((enc_name, v_args)) =
+                probe_working_encoder(&ffmpeg, even_w, even_h, attempts).await
+            {
+                let output_target = unique_output_path(&out_dir, &file_stem, ext, false);
+
+                let mut dec_args = dec_in_args.clone();
+                dec_args.extend([
+                    "-sws_flags".into(),
+                    "spline+accurate_rnd+full_chroma_int".into(),
+                    "-vf".into(),
+                    format!("scale={even_w}:{even_h}:flags=spline+accurate_rnd+full_chroma_int,format=rgb24"),
+                    "-f".into(),
+                    "rawvideo".into(),
+                    "-pix_fmt".into(),
+                    "rgb24".into(),
+                    "pipe:1".into(),
+                ]);
+
+                let mut enc_args: Vec<String> = vec![
+                    "-y".into(),
+                    "-f".into(),
+                    "rawvideo".into(),
+                    "-pix_fmt".into(),
+                    "rgb24".into(),
+                    "-s".into(),
+                    format!("{even_w}x{even_h}"),
+                    "-framerate".into(),
+                    fps_rational.clone(),
+                    "-i".into(),
+                    "pipe:0".into(),
+                ];
+
+                let has_audio = req.keep_audio;
+                if has_audio {
+                    if req.trim_enabled && trim_start_sec_for_audio > 0.0 {
+                        enc_args.extend(["-ss".into(), format!("{trim_start_sec_for_audio:.6}")]);
+                    }
+                    if req.trim_enabled && trim_span_for_audio > 0.0 {
+                        enc_args.extend(["-t".into(), format!("{trim_span_for_audio:.6}")]);
+                    }
+                    enc_args.extend(["-i".into(), req.input_path.clone()]);
+                    enc_args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a:0?".into()]);
+                }
+
+                let mut vf_parts: Vec<String> = Vec::new();
+                vf_parts.push(
+                    "scale=in_range=full:out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int,format=yuv420p"
+                        .into(),
+                );
+                if let Some(ref tf) = target_fps_filter {
+                    vf_parts.push(tf.clone());
+                }
+
+                if matches!(req.encoder.as_str(), "h264_hw" | "hevc_hw" | "mov") {
+                    enc_args.extend([
+                        "-sws_flags".into(),
+                        "spline+accurate_rnd+full_chroma_int".into(),
+                        "-vf".into(),
+                        vf_parts.join(","),
+                        "-r".into(),
+                        fps_rational.clone(),
+                        "-fps_mode".into(),
+                        "cfr".into(),
+                        "-bf".into(),
+                        "0".into(),
+                        "-g".into(),
+                        "48".into(),
+                        "-colorspace".into(),
+                        "bt709".into(),
+                        "-color_primaries".into(),
+                        "bt709".into(),
+                        "-color_trc".into(),
+                        "bt709".into(),
+                        "-color_range".into(),
+                        "tv".into(),
+                        "-movflags".into(),
+                        "+faststart".into(),
+                    ]);
+                } else if req.encoder == "prores_422_hq" {
+                    enc_args.extend([
+                        "-sws_flags".into(),
+                        "spline+accurate_rnd+full_chroma_int".into(),
+                        "-vf".into(),
+                        "scale=in_range=full:out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int".into(),
+                        "-r".into(),
+                        fps_rational.clone(),
+                        "-fps_mode".into(),
+                        "cfr".into(),
+                    ]);
+                } else {
+                    enc_args.extend([
+                        "-r".into(),
+                        fps_rational.clone(),
+                        "-fps_mode".into(),
+                        "cfr".into(),
+                    ]);
+                }
+
+                enc_args.extend(v_args);
+
+                if has_audio {
+                    if req.trim_enabled && trim_span_for_audio > 0.0 {
+                        let out_est = trim_span_for_audio;
+                        enc_args.extend(["-af".into(), "apad=pad_dur=0.1".into(), "-t".into(), format!("{out_est:.6}")]);
+                    } else {
+                        enc_args.extend(["-af".into(), "apad=pad_dur=0.1".into(), "-shortest".into()]);
+                    }
+                    if ext == "mov" || ext == "avi" {
+                        enc_args.extend(["-c:a".into(), "pcm_s16le".into()]);
+                    } else {
+                        enc_args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "320k".into()]);
+                    }
+                }
+
+                enc_args.push(output_target.to_string_lossy().to_string());
+
+                let est_src_frames = if trim_lookahead_used {
+                    trim_target_count + 1
+                } else {
+                    ((probe.duration.max(0.5) * src_fps).round() as usize).max(2)
+                };
+
+                let pipe_cfg_path = temp_root.join("pipe_cfg.json");
+                let pipe_cfg = serde_json::json!({
+                    "ffmpegBin": ffmpeg.to_string_lossy(),
+                    "decodeArgs": dec_args,
+                    "encodeArgs": enc_args,
+                    "width": even_w,
+                    "height": even_h,
+                    "factor": factor,
+                    "estimatedSourceFrames": est_src_frames,
+                    "sceneGuard": req.scene_guard,
+                    "sceneSensitivity": req.scene_sensitivity,
+                    "dropFinalAnchor": trim_lookahead_used,
+                });
+                std::fs::write(
+                    &pipe_cfg_path,
+                    serde_json::to_string(&pipe_cfg).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+
+                emit(make_event(
+                    &req.id,
+                    "running",
+                    Some(8.0),
+                    Some(&format!("RIFE {} ({}x)", chosen_model_name, factor)),
+                    Some(format!(
+                        "Streaming CUDA {} ({enc_name}, enhance={}) -> {}",
+                        chosen_model_name,
+                        use_enhance,
+                        output_target.display()
+                    )),
+                ));
+
+                let scale_val = if use_uhd_flag { "0.5" } else { "1.0" };
+                let factor_s = factor.to_string();
+                let cfg_s = pipe_cfg_path.to_string_lossy().to_string();
+                let mut pt_args: Vec<&str> = vec![
+                    "--pipe-config",
+                    &cfg_s,
+                    "--model",
+                    &chosen_model_name,
+                    "--factor",
+                    &factor_s,
+                    "--scale",
+                    scale_val,
+                ];
+                if req.temporal_tta {
+                    pt_args.push("--tta");
+                }
+                if use_enhance {
+                    pt_args.push("--enhance");
+                }
+                if trim_lookahead_used {
+                    pt_args.push("--drop-final-anchor");
+                }
+
+                run_python_progress_worker(
+                    PythonWorkerSpec {
+                        job_id: &req.id,
+                        python: &python,
+                        script: &bins.rife_script,
+                        args: &pt_args,
+                        default_stage: "Interpolating",
+                        base_pct: 8.0,
+                        span_pct: 90.0,
+                    },
+                    emit,
+                )
+                .await?;
+
+                let out_str = output_target.to_string_lossy().to_string();
+                emit(JobEvent {
+                    id: req.id.clone(),
+                    kind: "svfi".into(),
+                    status: "completed".into(),
+                    progress: Some(100.0),
+                    stage: Some("Completed".into()),
+                    output_path: Some(out_str.clone()),
+                    output_dir: Some(out_dir.to_string_lossy().to_string()),
+                    log_line: Some(format!("Saved -> {out_str}")),
+                    ..Default::default()
+                });
+                return Ok(());
+            }
+        }
+    }
+
+    // Standard PNG extraction pipeline (Caption Removal / 16-bit / PNG Seq / NCNN fallback)
+    emit(make_event(
+        &req.id,
+        "running",
+        Some(5.0),
+        Some("Extracting frames"),
+        Some(format!(
+            "Extracting lossless RGB PNG frames ({src_fps:.3} fps -> {factor}x)..."
+        )),
+    ));
+
+    let mut ext_args = dec_in_args;
     ext_args.extend([
         "-sws_flags".into(),
         "spline+accurate_rnd+full_chroma_int".into(),
@@ -871,16 +1249,7 @@ where
         .await?;
     }
 
-    // 1c. Determine output format before RIFE so PyTorch CUDA can fuse OpenProteus + RIFE + raw stream
-    let (ext, is_seq) = match req.encoder.as_str() {
-        "prores_422_hq" | "mov" | "prores_4444_xq" | "lossless_rgb" => ("mov", false),
-        "avi_lossless" => ("avi", false),
-        "png_seq" => ("png", true),
-        "jpg_seq" => ("jpg", true),
-        _ => ("mp4", false),
-    };
-
-    // Run separate pre-RIFE OpenProteus pass only when using NCNN fallback (CUDA RIFE runs it in-VRAM)
+    // Optional OpenProteus pre-pass for NCNN fallback (already computed in GPU in CUDA path)
     let mut neural_enhanced = false;
     if use_enhance && !can_try_cuda_rife {
         if let Some(python) = bins.python.clone().filter(|_| bins.enhance_script.exists()) {
@@ -1355,7 +1724,7 @@ where
     }
     vf_parts.push("pad=ceil(iw/2)*2:ceil(ih/2)*2".into());
     vf_parts.push(
-        "scale=out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int".into(),
+        "scale=in_range=full:out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int".into(),
     );
     if let Some(ref tf) = target_fps_filter {
         vf_parts.push(tf.clone());
@@ -1369,101 +1738,14 @@ where
         "pad=ceil(iw/2)*2:ceil(ih/2)*2".to_string()
     };
     let vf_prores = if use_enhance && !neural_enhanced {
-        "cas=strength=0.18,pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int".to_string()
+        "cas=strength=0.18,pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=in_range=full:out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int".to_string()
     } else if use_enhance {
-        "cas=strength=0.14,pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int".to_string()
+        "cas=strength=0.14,pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=in_range=full:out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int".to_string()
     } else {
-        "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int".to_string()
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=in_range=full:out_color_matrix=bt709:out_range=tv:flags=spline+accurate_rnd+full_chroma_int".to_string()
     };
 
-    let build_attempts = |encoder_choice: &str| -> Vec<(&'static str, Vec<String>)> {
-        let mut list: Vec<(&'static str, Vec<String>)> = Vec::new();
-        let pix_hevc_nv = if req.ten_bit { "p010le" } else { "yuv420p" };
-        let prof_hevc = if req.ten_bit { "main10" } else { "main" };
-        let pix_x265 = if req.ten_bit { "yuv420p10le" } else { "yuv420p" };
-
-        match encoder_choice {
-            "hevc_hw" => {
-                list.push(("hevc_nvenc", vec![
-                    "-c:v".into(), "hevc_nvenc".into(), "-profile:v".into(), prof_hevc.into(),
-                    "-pix_fmt".into(), pix_hevc_nv.into(), "-preset".into(), "p7".into(),
-                    "-tune".into(), "hq".into(), "-rc".into(), "constqp".into(), "-qp".into(), "4".into(),
-                    "-tag:v".into(), "hvc1".into(),
-                ]));
-                list.push(("hevc_amf", vec![
-                    "-c:v".into(), "hevc_amf".into(), "-quality".into(), "quality".into(),
-                    "-rc".into(), "cqp".into(), "-qp_i".into(), "4".into(), "-qp_p".into(), "4".into(),
-                    "-pix_fmt".into(), "yuv420p".into(), "-tag:v".into(), "hvc1".into(),
-                ]));
-                list.push(("hevc_qsv", vec![
-                    "-c:v".into(), "hevc_qsv".into(), "-global_quality".into(), "6".into(),
-                    "-pix_fmt".into(), "nv12".into(), "-tag:v".into(), "hvc1".into(),
-                ]));
-                list.push(("libx265", vec![
-                    "-c:v".into(), "libx265".into(), "-profile:v".into(), prof_hevc.into(),
-                    "-pix_fmt".into(), pix_x265.into(), "-preset".into(), "fast".into(),
-                    "-crf".into(), "6".into(), "-tag:v".into(), "hvc1".into(),
-                ]));
-            }
-            "avi_lossless" => {
-                list.push(("utvideo", vec![
-                    "-c:v".into(), "utvideo".into(), "-pix_fmt".into(), "rgb24".into(),
-                ]));
-                list.push(("ffv1", vec![
-                    "-c:v".into(), "ffv1".into(), "-level".into(), "3".into(),
-                    "-coder".into(), "1".into(), "-context".into(), "1".into(),
-                    "-g".into(), "1".into(), "-pix_fmt".into(), "rgb24".into(),
-                ]));
-            }
-            "prores_422_hq" => {
-                list.push(("prores_ks", vec![
-                    "-c:v".into(), "prores_ks".into(), "-profile:v".into(), "3".into(),
-                    "-pix_fmt".into(), "yuv422p10le".into(),
-                    "-colorspace".into(), "bt709".into(),
-                    "-color_primaries".into(), "bt709".into(),
-                    "-color_trc".into(), "bt709".into(),
-                    "-color_range".into(), "tv".into(),
-                ]));
-            }
-            "mov" | "lossless_rgb" => {
-                list.push(("h264_nvenc", vec![
-                    "-c:v".into(), "h264_nvenc".into(), "-profile:v".into(), "high".into(),
-                    "-pix_fmt".into(), "yuv420p".into(),
-                    "-preset".into(), "p7".into(), "-tune".into(), "hq".into(),
-                    "-rc".into(), "constqp".into(), "-qp".into(), "4".into(),
-                ]));
-                list.push(("libx264", vec![
-                    "-c:v".into(), "libx264".into(), "-profile:v".into(), "high".into(),
-                    "-preset".into(), "slow".into(),
-                    "-crf".into(), "6".into(), "-pix_fmt".into(), "yuv420p".into(),
-                ]));
-            }
-            "png_seq" => {
-                let pfmt = if req.ten_bit || is_16bit { "rgb48be" } else { "rgb24" };
-                list.push(("png", vec![
-                    "-c:v".into(), "png".into(), "-pix_fmt".into(), pfmt.into(),
-                    "-compression_level".into(), "3".into(),
-                ]));
-            }
-            _ => {
-                // Default h264_hw: Visually lossless constqp 4 + g=48 + bf=0 + faststart
-                list.push(("h264_nvenc", vec![
-                    "-c:v".into(), "h264_nvenc".into(), "-profile:v".into(), "high".into(),
-                    "-pix_fmt".into(), "yuv420p".into(),
-                    "-preset".into(), "p7".into(), "-tune".into(), "hq".into(),
-                    "-rc".into(), "constqp".into(), "-qp".into(), "4".into(),
-                ]));
-                list.push(("libx264", vec![
-                    "-c:v".into(), "libx264".into(), "-profile:v".into(), "high".into(),
-                    "-preset".into(), "slow".into(),
-                    "-crf".into(), "6".into(), "-pix_fmt".into(), "yuv420p".into(),
-                ]));
-            }
-        }
-        list
-    };
-
-    let attempts = build_attempts(&req.encoder);
+    let attempts = build_svfi_encoder_attempts(&req.encoder, req.ten_bit, is_16bit);
     let mut encoded_ok = false;
     let mut last_enc_err = String::new();
     let exact_video_dur = (final_frame_count as f64) / target_fps.max(1.0);

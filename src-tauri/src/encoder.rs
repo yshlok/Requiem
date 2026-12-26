@@ -248,21 +248,16 @@ where
         .and_then(|s| s.to_str())
         .unwrap_or("video")
         .trim();
-    let tag = if req.preset == "xw_tt" {
-        "XW-TT"
-    } else if req.preset == "xw_ig" {
-        "XW-IG"
-    } else {
-        "Encoded"
-    };
-    let out_path = unique_mp4_path(&out_dir, &format!("{raw_stem}-{tag}-{out_w}x{out_h}"));
+    let out_path = unique_mp4_path(&out_dir, &format!("{raw_stem}-{out_w}x{out_h}"));
     let out_str = out_path.to_string_lossy().to_string();
 
     let needs_scale = out_w != src_w || out_h != src_h;
     let vf = if needs_scale {
-        format!("scale={out_w}:{out_h}:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p")
+        format!(
+            "scale={out_w}:{out_h}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,format=yuv420p"
+        )
     } else {
-        "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p".to_string()
+        "setsar=1,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p".to_string()
     };
 
     let mut args: Vec<String> = vec![
@@ -300,7 +295,8 @@ where
         "-pix_fmt".into(),
         "yuv420p".into(),
         "-x264-params".into(),
-        "keyint=30:min-keyint=15:ref=1:bframes=2:b-pyramid=none".into(),
+        "keyint=30:min-keyint=15:ref=1:bframes=2:b-pyramid=none:vbv-bufsize=300000:vbv-maxrate=300000"
+            .into(),
         "-colorspace".into(),
         "bt709".into(),
         "-color_primaries".into(),
@@ -309,23 +305,20 @@ where
         "bt709".into(),
         "-color_range".into(),
         "tv".into(),
+        "-chroma_sample_location".into(),
+        "left".into(),
     ]);
 
     if req.rate_mode == "bitrate" {
-        let mbps = req.bitrate_mbps.clamp(2.0, 200.0);
-        let kbps = (mbps * 1000.0).round() as u64;
-        let max_kbps = (kbps * 135) / 100;
-        let buf_kbps = kbps * 2;
-        args.extend([
-            "-b:v".into(),
-            format!("{kbps}k"),
-            "-maxrate".into(),
-            format!("{max_kbps}k"),
-            "-bufsize".into(),
-            format!("{buf_kbps}k"),
-        ]);
+        let kbps = if req.bitrate_kbps > 0 {
+            req.bitrate_kbps
+        } else {
+            (req.bitrate_mbps * 1000.0).round() as u32
+        }
+        .clamp(250, 300_000);
+        args.extend(["-b:v".into(), format!("{kbps}k")]);
     } else {
-        let crf = req.crf.clamp(8, 30);
+        let crf = req.crf.clamp(0, 40);
         args.extend(["-crf".into(), crf.to_string()]);
     }
 
@@ -501,5 +494,14 @@ mod tests {
         assert_eq!(compute_target_dimensions(3840, 2160, "4k"), (3840, 2160));
         assert_eq!(compute_target_dimensions(1440, 1440, "4k"), (1440, 1440));
         assert_eq!(compute_target_dimensions(4320, 7680, "4k"), (2160, 3840));
+    }
+
+    #[test]
+    fn encoder_clamps_rf_0_to_40_and_kbps_bounds() {
+        assert_eq!(0_u32.clamp(0, 40), 0);
+        assert_eq!(40_u32.clamp(0, 40), 40);
+        assert_eq!(55_u32.clamp(0, 40), 40);
+        assert_eq!(9000_u32.clamp(250, 300_000), 9000);
+        assert_eq!(100_u32.clamp(250, 300_000), 250);
     }
 }

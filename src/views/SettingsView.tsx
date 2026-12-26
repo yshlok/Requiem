@@ -74,9 +74,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <div className="rq-page-header">
         <div>
           <h1 className="rq-page-title">Settings</h1>
-          <p className="rq-page-subtitle">
-            Dedicated tool folders, hardware acceleration, and Rust runtime diagnostics
-          </p>
+          <p className="rq-page-subtitle">Output folders, hardware & runtime</p>
         </div>
       </div>
 
@@ -122,23 +120,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: '4px' }}>
           <div>
-            <div style={{ fontSize: '13.5px', fontWeight: 500 }}>Open folder when download finishes</div>
-            <div style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
-              Automatically open the destination folder upon completion
-            </div>
+            <div style={{ fontSize: '13.5px', fontWeight: 500 }}>Open folder on completion</div>
           </div>
           <ToggleSwitch
             checked={settings.openFolderOnFinish}
             onChange={(next) => onUpdateSettings({ ...settings, openFolderOnFinish: next })}
-            label="Open folder on finish"
+            label="Open folder on completion"
           />
         </div>
       </section>
 
-      {/* Section 2: Compute & Zero-Idle Memory */}
+      {/* Section 2: Compute */}
       <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
         <div className="rq-card-title" style={{ marginBottom: 0 }}>
-          <span>Compute & Zero-Idle Memory</span>
+          <span>Compute</span>
           {engineStatus?.gpuName && (
             <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-muted)', textTransform: 'none' }}>
               {engineStatus.gpuName}
@@ -160,15 +155,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div>
-            <div style={{ fontSize: '13.5px', fontWeight: 500 }}>Ephemeral AI Worker Policy</div>
-            <div style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
-              Auto-unload AI separation worker immediately after each job (0 MB idle RAM / VRAM)
-            </div>
+            <div style={{ fontSize: '13.5px', fontWeight: 500 }}>Unload AI worker after job</div>
           </div>
           <ToggleSwitch
             checked={settings.autoUnloadWorker}
             onChange={(next) => onUpdateSettings({ ...settings, autoUnloadWorker: next })}
-            label="Ephemeral AI Worker Policy"
+            label="Unload AI worker after job"
           />
         </div>
       </section>
@@ -177,9 +169,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <section className="rq-card rq-stagger-3" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
         <div className="rq-card-title" style={{ marginBottom: 0 }}>
           <span>Browser Cookies</span>
-        </div>
-        <div style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
-          Import session cookies from a local browser when downloading age-restricted or login-gated clips.
         </div>
         <SegmentedControl
           options={COOKIE_OPTIONS}
