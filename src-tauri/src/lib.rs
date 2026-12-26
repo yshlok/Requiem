@@ -104,6 +104,14 @@ fn save_settings_cmd(next: AppSettings) -> AppSettings {
 }
 
 #[tauri::command]
+fn reset_preferences_cmd() -> AppSettings {
+    let cur = settings_snapshot();
+    let reset = settings::reset_preferences(cur);
+    *SETTINGS_STATE.lock().unwrap_or_else(|e| e.into_inner()) = reset.clone();
+    reset
+}
+
+#[tauri::command]
 fn get_history() -> Vec<QueueJob> {
     settings::load_history()
 }
@@ -540,17 +548,20 @@ fn get_analyzer_cache_cmd() -> Option<analyzer::AnalyzerCacheState> {
 
 #[tauri::command]
 async fn analyze_media_url_cmd(url: String) -> Result<analyzer::AnalyzerCacheState, String> {
-    analyzer::analyze_url_and_cache(url).await
+    let cfg = settings_snapshot();
+    analyzer::analyze_url_and_cache(url, cfg.cookie_browser).await
 }
 
 #[tauri::command]
 async fn cache_analyzer_preview_cmd() -> Result<analyzer::AnalyzerCacheState, String> {
-    analyzer::cache_active_preview().await
+    let cfg = settings_snapshot();
+    analyzer::cache_active_preview(cfg.cookie_browser).await
 }
 
 #[tauri::command]
 async fn refresh_analyzer_stats_cmd() -> Result<analyzer::AnalyzerCacheState, String> {
-    analyzer::refresh_cached_stats().await
+    let cfg = settings_snapshot();
+    analyzer::refresh_cached_stats(cfg.cookie_browser).await
 }
 
 #[tauri::command]
@@ -618,6 +629,7 @@ pub fn run() {
             win_is_maximized,
             get_settings,
             save_settings_cmd,
+            reset_preferences_cmd,
             get_history,
             save_history_cmd,
             get_engine_status_cmd,

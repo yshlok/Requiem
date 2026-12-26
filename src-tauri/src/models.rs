@@ -40,16 +40,35 @@ fn default_encoder_dir() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct DownloaderPreferences {
     pub quality: String,
     pub format: String,
+    pub default_video_format: String,
+    pub default_audio_format: String,
     pub no_watermark: bool,
     pub clip_trim: bool,
     pub trim_start: String,
     pub trim_end: String,
     pub clipboard_watch: bool,
     pub show_log: bool,
+}
+
+impl Default for DownloaderPreferences {
+    fn default() -> Self {
+        Self {
+            quality: "lossless".into(),
+            format: "mp4".into(),
+            default_video_format: "mp4".into(),
+            default_audio_format: "wav".into(),
+            no_watermark: true,
+            clip_trim: false,
+            trim_start: "00:00".into(),
+            trim_end: "00:15".into(),
+            clipboard_watch: false,
+            show_log: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,6 +296,24 @@ impl Default for PatcherPreferences {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+pub struct EncoderResolutionPreset {
+    pub rate_mode: String,
+    pub crf: u32,
+    pub bitrate_kbps: u32,
+}
+
+impl Default for EncoderResolutionPreset {
+    fn default() -> Self {
+        Self {
+            rate_mode: "crf".into(),
+            crf: 12,
+            bitrate_kbps: 9000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct EncoderPreferences {
     pub preset: String,
     pub resolution: String,
@@ -284,6 +321,8 @@ pub struct EncoderPreferences {
     pub crf: u32,
     pub bitrate_mbps: f64,
     pub bitrate_kbps: u32,
+    pub preset_1080p: EncoderResolutionPreset,
+    pub preset_4k: EncoderResolutionPreset,
 }
 
 impl Default for EncoderPreferences {
@@ -293,8 +332,18 @@ impl Default for EncoderPreferences {
             resolution: "1080p".into(),
             rate_mode: "crf".into(),
             crf: 12,
-            bitrate_mbps: 15.0,
-            bitrate_kbps: 15000,
+            bitrate_mbps: 9.0,
+            bitrate_kbps: 9000,
+            preset_1080p: EncoderResolutionPreset {
+                rate_mode: "crf".into(),
+                crf: 12,
+                bitrate_kbps: 9000,
+            },
+            preset_4k: EncoderResolutionPreset {
+                rate_mode: "crf".into(),
+                crf: 19,
+                bitrate_kbps: 25000,
+            },
         }
     }
 }

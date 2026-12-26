@@ -64,16 +64,7 @@ pub fn default_settings() -> AppSettings {
         open_folder_on_finish: false,
         ui_preferences: UiPreferences {
             active_view: "downloader".into(),
-            downloader: DownloaderPreferences {
-                quality: "lossless".into(),
-                format: "mp4".into(),
-                no_watermark: true,
-                clip_trim: false,
-                trim_start: "00:00".into(),
-                trim_end: "00:15".into(),
-                clipboard_watch: false,
-                show_log: false,
-            },
+            downloader: DownloaderPreferences::default(),
             vocal_remover: VocalRemoverPreferences {
                 model: "mel_band_roformer".into(),
                 format: "wav".into(),
@@ -143,6 +134,25 @@ pub fn save_settings(next: AppSettings) -> AppSettings {
     next
 }
 
+pub fn reset_preferences(current: AppSettings) -> AppSettings {
+    let mut def = default_settings();
+    def.video_download_dir = current.video_download_dir;
+    def.audio_download_dir = current.audio_download_dir;
+    def.svfi_dir = current.svfi_dir;
+    def.patcher_dir = current.patcher_dir;
+    def.encoder_dir = current.encoder_dir;
+    def.separation_dir = current.separation_dir;
+    def.converter_dir = current.converter_dir;
+    def.clipper_dir = current.clipper_dir;
+    def.voice_studio_dir = current.voice_studio_dir;
+    def.captions_dir = current.captions_dir;
+    def.analyzer_dir = current.analyzer_dir;
+    def.bg_remover_dir = current.bg_remover_dir;
+    def.auto_cut_dir = current.auto_cut_dir;
+    def.ui_preferences.active_view = current.ui_preferences.active_view;
+    save_settings(def)
+}
+
 pub fn load_history() -> Vec<QueueJob> {
     let p = history_path();
     if let Ok(raw) = std::fs::read_to_string(&p) {
@@ -193,5 +203,11 @@ mod tests {
         assert_eq!(parsed.ui_preferences.svfi.factor, 8);
         assert_eq!(parsed.ui_preferences.svfi.model, "rife-v4.26");
         assert!(!parsed.ui_preferences.svfi.detail_enhance);
+        assert_eq!(parsed.ui_preferences.encoder.preset_1080p.crf, 12);
+        assert_eq!(parsed.ui_preferences.encoder.preset_1080p.bitrate_kbps, 9000);
+        assert_eq!(parsed.ui_preferences.encoder.preset_4k.crf, 19);
+        assert_eq!(parsed.ui_preferences.encoder.preset_4k.bitrate_kbps, 25000);
+        assert_eq!(parsed.ui_preferences.downloader.default_video_format, "mp4");
+        assert_eq!(parsed.ui_preferences.downloader.default_audio_format, "wav");
     }
 }

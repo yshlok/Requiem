@@ -314,12 +314,14 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
   const report: AnalyzerReport | null = cache?.report ?? null;
 
   const engagementRate = useMemo(() => {
-    const views = report?.statistics?.views ?? 0;
-    if (!views || views <= 0) return report ? '0.00' : '0';
+    const views = report?.statistics?.views;
+    if (views === null || views === undefined || views <= 0) {
+      return report ? '—' : '0%';
+    }
     const likes = report?.statistics?.likes ?? 0;
     const comments = report?.statistics?.comments ?? 0;
     const shares = report?.statistics?.shares ?? 0;
-    return (((likes + comments + shares) / views) * 100).toFixed(2);
+    return `${(((likes + comments + shares) / views) * 100).toFixed(2)}%`;
   }, [report]);
 
   const regionInfo = useMemo(
@@ -774,7 +776,7 @@ export const AnalyzerView: React.FC<AnalyzerViewProps> = ({
                 className="mono"
                 style={{ fontWeight: 600, color: report ? 'var(--ink-primary)' : 'var(--ink-muted)' }}
               >
-                {engagementRate}%
+                {engagementRate}
               </span>
             </div>
           </section>

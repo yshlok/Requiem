@@ -163,11 +163,26 @@ def inspect_mp4_shore_signature(video_url: str, local_file: Optional[str] = None
     return tags[:4]
 
 
-def probe_stream_with_ffprobe(ffprobe_bin: str, target: str) -> Dict[str, Any]:
+def platform_referer(url: str) -> str:
+    p = detect_platform(url)
+    if p == "instagram":
+        return "https://www.instagram.com/"
+    if p == "tiktok":
+        return "https://www.tiktok.com/"
+    if p == "twitter":
+        return "https://x.com/"
+    if p == "youtube":
+        return "https://www.youtube.com/"
+    return ""
+
+
+def probe_stream_with_ffprobe(ffprobe_bin: str, target: str, referer: str = "") -> Dict[str, Any]:
     try:
         cmd = [ffprobe_bin, "-v", "error"]
         if target.startswith("http"):
             cmd.extend(["-user_agent", UA_BROWSER, "-rw_timeout", "10000000"])
+            if referer:
+                cmd.extend(["-headers", f"Referer: {referer}\r\n"])
         cmd.extend([
             "-show_entries",
             "format=size,bit_rate,duration:stream=codec_type,codec_name,profile,width,height,r_frame_rate,avg_frame_rate,bit_rate,color_transfer,color_primaries,pix_fmt",
@@ -465,20 +480,42 @@ def extract_ytdlp_report(
     platform: str,
     ytdlp_bin: str,
     node_bin: str,
+    ffprobe_bin: str = "",
+    cookie_browser: str = "",
     stats_only: bool = False,
 ) -> Dict[str, Any]:
-    cmd = [ytdlp_bin, "-J", "--no-playlist", "--no-warnings"]
+    cmd = [ytdlp_bin, "-J", "--no-playlist", "--no-warnings", "--no-check-certificates"]
     if node_bin and os.path.isfile(node_bin):
         cmd.extend(["--js-runtimes", f"node:{node_bin}"])
     else:
         cmd.extend(["--js-runtimes", "node"])
-    cmd.append(url)
+    if cookie_browser and cookie_browser != "none":
+        cmd.extend(["--cookies-from-browser", cookie_browser])
+    cmd.extend(["--", url])
 
     res = run_capture(cmd, timeout=35)
     if res.returncode != 0 or not res.stdout.strip():
         raise RuntimeError(res.stderr.strip().splitlines()[-1] if res.stderr.strip() else "Failed to fetch media info.")
 
     j = json.loads(res.stdout)
+    if j.get("_type") == "playlist" or isinstance(j.get("entries"), list):
+        entries = [e for e in (j.get("entries") or []) if isinstance(e, dict)]
+        chosen = next(
+            (
+                e
+                for e in entries
+                if any(
+                    f.get("vcodec") not in (None, "none") or f.get("ext") == "mp4"
+                    for f in (e.get("formats") or [])
+                )
+                or e.get("vcodec") not in (None, "none")
+            ),
+            entries[0] if entries else None,
+        )
+        if chosen:
+            parent_meta = {k: v for k, v in j.items() if k != "entries" and v is not None}
+            j = {**parent_meta, **chosen}
+
     views = safe_int(j.get("view_count"))
     likes = safe_int(j.get("like_count"))
     comments = safe_int(j.get("comment_count"))
@@ -512,6 +549,19 @@ def extract_ytdlp_report(
         reverse=True,
     )
 
+    muxed_fmts = [
+        f
+        for f in formats
+        if f.get("ext") == "mp4"
+        and str(f.get("url") or "").startswith("https://")
+        and (
+            (f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none"))
+            or (f.get("vcodec") is None and f.get("acodec") is None and str(f.get("format_id") or "") in ("1", "2", "3"))
+        )
+    ]
+    if not vid_fmts and muxed_fmts:
+        vid_fmts = muxed_fmts
+
     best_f = vid_fmts[0] if vid_fmts else {}
     width = safe_int(best_f.get("width") or j.get("width"))
     height = safe_int(best_f.get("height") or j.get("height"))
@@ -525,10 +575,45 @@ def extract_ytdlp_report(
     if size_bytes == 0 and bitrate_bps > 0 and duration > 0:
         size_bytes = int((bitrate_bps / 8.0) * duration)
 
+    has_any_video = bool(vid_fmts) or bool(muxed_fmts) or (j.get("vcodec") not in (None, "none"))
+    is_image_only = not has_any_video
+
+    # Select fast progressive MP4 preview URL (essential for Instagram/X progressive H.264 streams)
+    preview_url = ""
+    if muxed_fmts:
+        under_1080 = [
+            f
+            for f in muxed_fmts
+            if (min(safe_int(f.get("width")) or 0, safe_int(f.get("height")) or 0) <= 1080)
+        ]
+        cand_list = under_1080 or muxed_fmts
+        cand_list.sort(
+            key=lambda f: min(safe_int(f.get("width")) or 0, safe_int(f.get("height")) or 0),
+            reverse=True,
+        )
+        preview_url = str(cand_list[0].get("url") or "")
+
+    # Enrich missing duration/FPS/byte size/HDR signal on top CDN stream via ffprobe
+    if not stats_only and not is_image_only and ffprobe_bin and (fps <= 0.0 or duration <= 0.0 or size_bytes <= 0):
+        probe_target = str(best_f.get("url") or preview_url or "")
+        if probe_target.startswith("https://"):
+            pinfo = probe_stream_with_ffprobe(ffprobe_bin, probe_target, referer=platform_referer(url))
+            if pinfo:
+                width = width or pinfo.get("width")
+                height = height or pinfo.get("height")
+                fps = fps if fps > 0.0 else (pinfo.get("fps") or 0.0)
+                if not codec or codec == "none":
+                    codec = str(pinfo.get("codec") or "")
+                bitrate_bps = bitrate_bps or (pinfo.get("bitrateBps") or 0)
+                size_bytes = size_bytes or (pinfo.get("bytes") or 0)
+                duration = duration if duration > 0.0 else (pinfo.get("duration") or 0.0)
+                if pinfo.get("hdrSignal"):
+                    dyn_range = str(pinfo["hdrSignal"])
+
     streams: List[Dict[str, Any]] = []
     if not stats_only:
         seen_keys = set()
-        for f in vid_fmts[:16]:
+        for idx, f in enumerate(vid_fmts[:16]):
             fw = safe_int(f.get("width")) or 0
             fh = safe_int(f.get("height")) or 0
             ffps = safe_float(f.get("fps")) or 0.0
@@ -538,14 +623,21 @@ def extract_ytdlp_report(
                 continue
             seen_keys.add(k)
             f_kbps = safe_float(f.get("vbr") or f.get("tbr")) or 0.0
+            f_bytes = safe_int(f.get("filesize") or f.get("filesize_approx")) or 0
+            if idx == 0:
+                if fw == (width or 0) and fh == (height or 0):
+                    if ffps <= 0.0 and fps > 0.0:
+                        ffps = fps
+                    if f_bytes <= 0 and size_bytes > 0:
+                        f_bytes = size_bytes
             streams.append({
                 "label": str(f.get("format_note") or f.get("format_id") or "stream"),
                 "width": fw,
                 "height": fh,
                 "fps": ffps,
-                "bitrateBps": int(f_kbps * 1000),
-                "codec": fc,
-                "bytes": safe_int(f.get("filesize") or f.get("filesize_approx")) or 0,
+                "bitrateBps": int(f_kbps * 1000) or (bitrate_bps if idx == 0 else 0),
+                "codec": fc or (codec.split(".")[0] if idx == 0 else ""),
+                "bytes": f_bytes,
                 "url": "",
             })
 
@@ -556,13 +648,27 @@ def extract_ytdlp_report(
         except Exception:
             upload_ts = None
 
+    raw_title = str(j.get("title") or "").strip()
+    raw_desc = str(j.get("description") or "").strip()
+    if platform == "instagram":
+        author_handle = str(j.get("channel") or j.get("uploader_id") or j.get("uploader") or "")
+        author_name = str(j.get("uploader") or j.get("channel") or author_handle)
+        if (not raw_title or re.match(r"^(?:video|photo|reel|post)\s+by\s+", raw_title, re.I)) and raw_desc:
+            display_title = raw_desc
+        else:
+            display_title = raw_title or raw_desc or url
+    else:
+        author_handle = str(j.get("uploader_id") or j.get("channel") or j.get("uploader") or "")
+        author_name = str(j.get("channel") or j.get("uploader") or "")
+        display_title = raw_title or raw_desc or url
+
     return {
         "platform": platform,
         "url": url,
         "id": str(j.get("id") or ""),
-        "title": str(j.get("title") or url),
-        "authorHandle": str(j.get("uploader_id") or j.get("uploader") or ""),
-        "authorName": str(j.get("channel") or j.get("uploader") or ""),
+        "title": display_title,
+        "authorHandle": author_handle,
+        "authorName": author_name,
         "authorAvatar": "",
         "authorFollowers": safe_int(j.get("channel_follower_count")),
         "region": "",
@@ -570,6 +676,7 @@ def extract_ytdlp_report(
         "duration": duration,
         "sourceLabel": str(j.get("extractor_key") or platform).title(),
         "shoreTags": [],
+        "isImageOnly": is_image_only,
         "statistics": {
             "views": views,
             "likes": likes,
@@ -587,7 +694,7 @@ def extract_ytdlp_report(
             "width": width,
             "height": height,
             "fps": fps,
-            "codec": codec.split(".")[0] if codec else "h264",
+            "codec": (codec.split(".")[0] if codec and codec != "none" else ("image" if is_image_only else "h264")),
             "bitrateBps": bitrate_bps,
             "bytes": size_bytes,
             "hdrSignal": dyn_range,
@@ -596,6 +703,7 @@ def extract_ytdlp_report(
         "musicTitle": str(j.get("track") or ""),
         "thumbnail": str(j.get("thumbnail") or ""),
         "bestDownloadUrl": "",
+        "previewUrl": preview_url,
         "streams": streams[:8],
     }
 
@@ -622,6 +730,47 @@ def probe_local_video_codec(ffprobe_bin: str, file_path: Path) -> str:
         return ""
 
 
+def normalize_preview_mp4(
+    ffmpeg_bin: str,
+    ffprobe_bin: str,
+    src_file: Path,
+    dest_file: Path,
+    codec_hint: str = "",
+) -> bool:
+    actual_codec = probe_local_video_codec(ffprobe_bin, src_file) or codec_hint.lower()
+    if not actual_codec:
+        return False
+    need_transcode = any(c in actual_codec for c in ("hevc", "h265", "hev1", "hvc1", "vp9", "vp09", "av1", "av01"))
+    tmp_out = dest_file.with_suffix(".norm.mp4")
+    tmp_out.unlink(missing_ok=True)
+    if not need_transcode:
+        fast_copy = run_capture(
+            [ffmpeg_bin, "-y", "-v", "error", "-i", str(src_file), "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp_out)],
+            timeout=25,
+        )
+        if fast_copy.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 10_000:
+            os.replace(tmp_out, dest_file)
+            return True
+        tmp_out.unlink(missing_ok=True)
+
+    for v_enc in (
+        ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "23"],
+        ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "22"],
+    ):
+        cmd = [
+            ffmpeg_bin, "-y", "-v", "error", "-i", str(src_file),
+            "-vf", "scale=w='min(iw,1080)':h=-2:force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p",
+            *v_enc, "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp_out),
+        ]
+        res = run_capture(cmd, timeout=55)
+        if res.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 10_000:
+            os.replace(tmp_out, dest_file)
+            return True
+        tmp_out.unlink(missing_ok=True)
+    return False
+
+
 def cache_playable_preview(
     url: str,
     report: Dict[str, Any],
@@ -630,8 +779,11 @@ def cache_playable_preview(
     ffprobe_bin: str,
     ytdlp_bin: str,
     node_bin: str,
+    cookie_browser: str = "",
 ) -> str:
     """Downloads a fast playable H.264/AAC MP4 preview into cache_dir for instant playback."""
+    if report.get("isImageOnly"):
+        return ""
     cache_dir.mkdir(parents=True, exist_ok=True)
     h = hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
     dest = cache_dir / f"preview_{h}.mp4"
@@ -650,14 +802,15 @@ def cache_playable_preview(
     preview_url = str(report.get("previewUrl") or report.get("bestDownloadUrl") or "")
     best_url = str(report.get("bestDownloadUrl") or "")
     stream_url = preview_url if preview_url.startswith("https://") else best_url
+    referer = platform_referer(url)
     if stream_url.startswith("https://"):
         raw_tmp = cache_dir / f"preview_{h}.raw.mp4"
         raw_tmp.unlink(missing_ok=True)
         try:
-            req = urllib.request.Request(
-                stream_url,
-                headers={"User-Agent": UA_BROWSER, "Referer": "https://www.tiktok.com/"},
-            )
+            hdrs = {"User-Agent": UA_BROWSER}
+            if referer:
+                hdrs["Referer"] = referer
+            req = urllib.request.Request(stream_url, headers=hdrs)
             downloaded = 0
             with urllib.request.urlopen(req, timeout=25) as resp, open(raw_tmp, "wb") as out_f:
                 while True:
@@ -672,55 +825,39 @@ def cache_playable_preview(
             raw_tmp.unlink(missing_ok=True)
 
         if raw_tmp.is_file() and raw_tmp.stat().st_size > 10_000:
-            actual_codec = probe_local_video_codec(ffprobe_bin, raw_tmp) or str((report.get("quality") or {}).get("codec") or "").lower()
-            need_transcode = any(c in actual_codec for c in ("hevc", "h265", "hev1", "hvc1", "vp9", "av1", "av01"))
-            if not need_transcode:
-                fast_copy = run_capture(
-                    [ffmpeg_bin, "-y", "-v", "error", "-i", str(raw_tmp), "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp_dest)],
-                    timeout=20,
-                )
-                if fast_copy.returncode == 0 and tmp_dest.is_file() and tmp_dest.stat().st_size > 10_000:
-                    raw_tmp.unlink(missing_ok=True)
-                    os.replace(tmp_dest, dest)
-                    return str(dest)
-                tmp_dest.unlink(missing_ok=True)
-
-            # GPU NVENC fast transcode -> libx264 ultrafast fallback
-            for v_enc in (
-                ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "23"],
-                ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "22"],
-            ):
-                cmd = [
-                    ffmpeg_bin, "-y", "-v", "error", "-i", str(raw_tmp),
-                    "-vf", "scale=w='min(iw,1080)':h=-2:force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p",
-                    *v_enc, "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp_dest),
-                ]
-                res = run_capture(cmd, timeout=45)
-                if res.returncode == 0 and tmp_dest.is_file() and tmp_dest.stat().st_size > 10_000:
-                    raw_tmp.unlink(missing_ok=True)
-                    os.replace(tmp_dest, dest)
-                    return str(dest)
-                tmp_dest.unlink(missing_ok=True)
+            codec_hint = str((report.get("quality") or {}).get("codec") or "")
+            if normalize_preview_mp4(ffmpeg_bin, ffprobe_bin, raw_tmp, dest, codec_hint=codec_hint):
+                raw_tmp.unlink(missing_ok=True)
+                return str(dest)
         raw_tmp.unlink(missing_ok=True)
 
-    # Generic fallback via yt-dlp (cap 1080p H.264/AAC MP4 for fast preview caching)
+    # Generic fallback via yt-dlp (supports AVC, Instagram VP9 DASH, progressive streams, etc.)
     cmd = [
         ytdlp_bin,
         "--no-playlist",
         "--no-warnings",
-        "-f", "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]",
-        "--merge-output-format", "mp4",
-        "--ffmpeg-location", str(Path(ffmpeg_bin).parent),
-        "-o", str(tmp_dest),
+        "--no-check-certificates",
+        "-f",
+        "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+        "--merge-output-format",
+        "mp4",
+        "--ffmpeg-location",
+        str(Path(ffmpeg_bin).parent),
+        "-o",
+        str(tmp_dest),
     ]
     if node_bin and os.path.isfile(node_bin):
         cmd.extend(["--js-runtimes", f"node:{node_bin}"])
     else:
         cmd.extend(["--js-runtimes", "node"])
-    cmd.append(url)
+    if cookie_browser and cookie_browser != "none":
+        cmd.extend(["--cookies-from-browser", cookie_browser])
+    cmd.extend(["--", url])
     res = run_capture(cmd, timeout=120)
     if res.returncode == 0 and tmp_dest.is_file() and tmp_dest.stat().st_size > 10_000:
+        if normalize_preview_mp4(ffmpeg_bin, ffprobe_bin, tmp_dest, dest):
+            tmp_dest.unlink(missing_ok=True)
+            return str(dest)
         os.replace(tmp_dest, dest)
         return str(dest)
     tmp_dest.unlink(missing_ok=True)
@@ -735,6 +872,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--preview-url", default="")
     p.add_argument("--best-url", default="")
     p.add_argument("--codec", default="")
+    p.add_argument("--cookie-browser", default="")
     p.add_argument("--cache-dir", default="")
     p.add_argument("--cached-video", default="")
     p.add_argument("--ffmpeg-bin", default="ffmpeg")
@@ -774,10 +912,19 @@ def main() -> int:
                 ffprobe_bin=args.ffprobe_bin,
                 ytdlp_bin=args.ytdlp_bin,
                 node_bin=args.node_bin,
+                cookie_browser=args.cookie_browser,
             )
             tags = inspect_mp4_shore_signature("", cached_path) if cached_path else []
+            cached_dur = 0.0
+            if cached_path and args.ffprobe_bin:
+                pinfo = probe_stream_with_ffprobe(args.ffprobe_bin, cached_path)
+                cached_dur = float(pinfo.get("duration") or 0.0)
             print(
-                "[RESULT]" + json.dumps({"cachedVideoPath": cached_path, "shoreTags": tags}, ensure_ascii=False),
+                "[RESULT]"
+                + json.dumps(
+                    {"cachedVideoPath": cached_path, "shoreTags": tags, "duration": cached_dur},
+                    ensure_ascii=False,
+                ),
                 flush=True,
             )
             return 0
@@ -797,6 +944,8 @@ def main() -> int:
                 platform=platform,
                 ytdlp_bin=args.ytdlp_bin,
                 node_bin=args.node_bin,
+                ffprobe_bin=args.ffprobe_bin,
+                cookie_browser=args.cookie_browser,
                 stats_only=args.stats_only,
             )
 
@@ -811,6 +960,7 @@ def main() -> int:
                 ffprobe_bin=args.ffprobe_bin,
                 ytdlp_bin=args.ytdlp_bin,
                 node_bin=args.node_bin,
+                cookie_browser=args.cookie_browser,
             )
             if cached_path and not report.get("shoreTags"):
                 tags = inspect_mp4_shore_signature("", cached_path)

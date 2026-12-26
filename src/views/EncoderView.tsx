@@ -76,12 +76,16 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
 }) => {
   const prefs = settings.uiPreferences.encoder;
   const activeRes: EncoderResolution = prefs.resolution === '4k' ? '4k' : '1080p';
+  const preset1080p = prefs.preset1080p ?? { rateMode: 'crf' as const, crf: 12, bitrateKbps: 9000 };
+  const preset4k = prefs.preset4k ?? { rateMode: 'crf' as const, crf: 19, bitrateKbps: 25000 };
+  const savedResPreset = activeRes === '4k' ? preset4k : preset1080p;
+
   const activeRateMode: EncoderRateMode = prefs.rateMode === 'bitrate' ? 'bitrate' : 'crf';
-  const activeCrf = Number.isFinite(prefs.crf) ? Math.max(0, Math.min(40, prefs.crf)) : 12;
+  const activeCrf = Number.isFinite(prefs.crf) ? Math.max(0, Math.min(40, prefs.crf)) : savedResPreset.crf;
   const savedKbps =
     prefs.bitrateKbps && prefs.bitrateKbps > 0
       ? prefs.bitrateKbps
-      : Math.round((prefs.bitrateMbps || 15) * 1000);
+      : Math.round((prefs.bitrateMbps || savedResPreset.bitrateKbps / 1000) * 1000);
 
   const [kbpsDraft, setKbpsDraft] = useState<string>(String(savedKbps));
   const [probe, setProbe] = useState<MediaProbeResult | null>(null);
@@ -105,9 +109,25 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
           crf: activeCrf,
           bitrateMbps: savedKbps / 1000,
           bitrateKbps: savedKbps,
+          preset1080p,
+          preset4k,
           ...patch,
         },
       },
+    });
+  };
+
+  const handleSelectResolution = (nextRes: EncoderResolution) => {
+    const targetPreset = nextRes === '4k' ? preset4k : preset1080p;
+    const clampedCrf = Math.max(0, Math.min(40, Math.round(targetPreset.crf)));
+    const clampedKbps = Math.max(250, Math.min(300000, Math.round(targetPreset.bitrateKbps)));
+    setKbpsDraft(String(clampedKbps));
+    patchPrefs({
+      resolution: nextRes,
+      rateMode: targetPreset.rateMode === 'bitrate' ? 'bitrate' : 'crf',
+      crf: clampedCrf,
+      bitrateKbps: clampedKbps,
+      bitrateMbps: clampedKbps / 1000,
     });
   };
 
@@ -160,6 +180,26 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
     const v = parseInt(kbpsDraft.replace(/[^\d]/g, ''), 10);
     return Number.isFinite(v) && v > 0 ? Math.max(250, Math.min(300000, v)) : savedKbps;
   }, [kbpsDraft, savedKbps]);
+
+  const matchesSavedPreset =
+    savedResPreset.rateMode === activeRateMode &&
+    (activeRateMode === 'crf'
+      ? Math.round(savedResPreset.crf) === activeCrf
+      : Math.round(savedResPreset.bitrateKbps) === parsedKbps);
+
+  const handleSaveAsDefault = () => {
+    const updatedPreset = {
+      rateMode: activeRateMode,
+      crf: activeCrf,
+      bitrateKbps: parsedKbps,
+    };
+    patchPrefs(
+      activeRes === '4k'
+        ? { preset4k: updatedPreset }
+        : { preset1080p: updatedPreset }
+    );
+    onNotify(`Saved ${activeRes === '4k' ? '4K' : '1080p'} default preset.`);
+  };
 
   const estimatedMb = useMemo(() => {
     if (!probe?.duration || activeRateMode !== 'bitrate') return null;
@@ -395,20 +435,33 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
             <SegmentedControl
               options={RESOLUTIONS}
               value={activeRes}
-              onChange={(resolution) => patchPrefs({ resolution })}
+              onChange={handleSelectResolution}
               variant="subtle"
             />
           </div>
 
           {/* 2. Rate Control (RF 0..40 or Average Bitrate in kbps) */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            <div className="rq-card-title" style={{ marginBottom: 0, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div className="rq-card-title" style={{ marginBottom: 0, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
               <span>RATE CONTROL</span>
-              <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-secondary)' }}>
-                {activeRateMode === 'crf'
-                  ? `RF ${activeCrf}`
-                  : `${parsedKbps} kbps (${(parsedKbps / 1000).toFixed(1)} Mbps)${estimatedMb ? ` · ~${estimatedMb.toFixed(1)} MB` : ''}`}
-              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-secondary)' }}>
+                  {activeRateMode === 'crf'
+                    ? `RF ${activeCrf}`
+                    : `${parsedKbps} kbps (${(parsedKbps / 1000).toFixed(1)} Mbps)${estimatedMb ? ` · ~${estimatedMb.toFixed(1)} MB` : ''}`}
+                </span>
+                {!matchesSavedPreset && (
+                  <button
+                    type="button"
+                    className="rq-btn-ghost"
+                    style={{ height: '24px', padding: '0 8px', fontSize: '10.5px', textTransform: 'none', letterSpacing: 0 }}
+                    onClick={handleSaveAsDefault}
+                    title={`Save as ${activeRes === '4k' ? '4K' : '1080p'} default preset`}
+                  >
+                    Save Preset
+                  </button>
+                )}
+              </div>
             </div>
 
             <SegmentedControl

@@ -111,6 +111,12 @@ export type EncoderPreset = 'xw_tt' | 'xw_ig' | 'custom' | '';
 export type EncoderResolution = '1080p' | '4k';
 export type EncoderRateMode = 'crf' | 'bitrate';
 
+export interface EncoderResolutionPreset {
+  rateMode: EncoderRateMode;
+  crf: number;
+  bitrateKbps: number;
+}
+
 export interface EncoderPreferences {
   preset: EncoderPreset;
   resolution: EncoderResolution;
@@ -118,6 +124,8 @@ export interface EncoderPreferences {
   crf: number;
   bitrateMbps: number;
   bitrateKbps?: number;
+  preset1080p?: EncoderResolutionPreset;
+  preset4k?: EncoderResolutionPreset;
 }
 
 export type QueueFilter = 'all' | 'active' | 'completed' | 'download' | 'svfi' | 'patcher' | 'encoder' | 'separation';
@@ -125,6 +133,8 @@ export type QueueFilter = 'all' | 'active' | 'completed' | 'download' | 'svfi' |
 export interface DownloaderPreferences {
   quality: QualityPreset;
   format: DownloadFormat;
+  defaultVideoFormat?: DownloadFormat;
+  defaultAudioFormat?: DownloadFormat;
   noWatermark: boolean;
   clipTrim: boolean;
   trimStart: string;
@@ -537,6 +547,7 @@ export interface AnalyzerReport {
   duration: number;
   sourceLabel: string;
   shoreTags: string[];
+  isImageOnly?: boolean;
   statistics: {
     views: number | null;
     likes: number | null;

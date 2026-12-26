@@ -648,6 +648,7 @@ export const App: React.FC = () => {
                 onUpdateSettings={updateSettings}
                 engineStatus={engineStatus}
                 onRefreshEngine={refreshEngine}
+                onNotify={(msg) => pushToast(msg)}
               />
             )}
           </div>

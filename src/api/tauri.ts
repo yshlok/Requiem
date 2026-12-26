@@ -71,6 +71,7 @@ export const requiemApi = {
   settings: {
     get: () => invoke<AppSettings>('get_settings'),
     save: (next: AppSettings) => invoke<AppSettings>('save_settings_cmd', { next }),
+    resetPreferences: () => invoke<AppSettings>('reset_preferences_cmd'),
   },
   history: {
     get: () => invoke<QueueJob[]>('get_history'),

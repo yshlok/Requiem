@@ -654,11 +654,13 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
                 options={QUALITY_OPTIONS}
                 value={prefs.quality}
                 onChange={(val) => {
+                  const defVideo = prefs.defaultVideoFormat || 'mp4';
+                  const defAudio = prefs.defaultAudioFormat || 'wav';
                   const nextFormat =
                     val === 'audio' && !AUDIO_FORMATS.has(prefs.format)
-                      ? 'wav'
+                      ? defAudio
                       : val !== 'audio' && AUDIO_FORMATS.has(prefs.format)
-                        ? 'mp4'
+                        ? defVideo
                         : prefs.format;
                   updatePrefs({ quality: val, format: nextFormat });
                 }}

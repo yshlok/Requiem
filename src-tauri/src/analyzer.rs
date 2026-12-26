@@ -63,6 +63,7 @@ pub fn clear_analyzer_cache() -> Result<(), String> {
 
 async fn invoke_analyzer_worker(
     url: &str,
+    cookie_browser: &str,
     stats_only: bool,
     cache_dir: Option<&Path>,
     cached_video: Option<&str>,
@@ -90,6 +91,9 @@ async fn invoke_analyzer_worker(
     }
     if let Some(cv) = cached_video.filter(|s| !s.is_empty()) {
         args.extend(["--cached-video".into(), cv.to_string()]);
+    }
+    if !cookie_browser.is_empty() && cookie_browser != "none" {
+        args.extend(["--cookie-browser".into(), cookie_browser.to_string()]);
     }
     if let Some(ff) = &bins.ffmpeg {
         args.extend(["--ffmpeg-bin".into(), ff.to_string_lossy().to_string()]);
@@ -133,10 +137,13 @@ async fn invoke_analyzer_worker(
     serde_json::from_str::<Value>(json_line).map_err(|e| format!("Invalid analyzer JSON: {e}"))
 }
 
-pub async fn analyze_url_and_cache(url: String) -> Result<AnalyzerCacheState, String> {
+pub async fn analyze_url_and_cache(
+    url: String,
+    cookie_browser: String,
+) -> Result<AnalyzerCacheState, String> {
     let trimmed = downloader::validate_http_url(&url)?;
-    // Phase 1: Return telemetry immediately (~1s) without blocking on preview video download
-    let mut report = invoke_analyzer_worker(&trimmed, false, None, None).await?;
+    // Phase 1: Return telemetry immediately without blocking on preview video download
+    let mut report = invoke_analyzer_worker(&trimmed, &cookie_browser, false, None, None).await?;
     if let Some(obj) = report.as_object_mut() {
         obj.insert("cachedVideoPath".into(), Value::String(String::new()));
     }
@@ -158,7 +165,7 @@ pub async fn analyze_url_and_cache(url: String) -> Result<AnalyzerCacheState, St
     Ok(state)
 }
 
-pub async fn cache_active_preview() -> Result<AnalyzerCacheState, String> {
+pub async fn cache_active_preview(cookie_browser: String) -> Result<AnalyzerCacheState, String> {
     let mut existing = load_analyzer_cache().ok_or_else(|| "No active analyzed URL.".to_string())?;
     let cache_dir = analyzer_cache_dir();
 
@@ -174,6 +181,10 @@ pub async fn cache_active_preview() -> Result<AnalyzerCacheState, String> {
     let preview_url = existing.report["previewUrl"].as_str().unwrap_or_default().to_string();
     let best_url = existing.report["bestDownloadUrl"].as_str().unwrap_or_default().to_string();
     let codec = existing.report["quality"]["codec"].as_str().unwrap_or_default().to_string();
+    let is_photo_only = existing.report["isImageOnly"].as_bool().unwrap_or(false);
+    if is_photo_only {
+        return Ok(existing);
+    }
 
     let mut args: Vec<String> = vec![
         "-u".into(),
@@ -190,6 +201,9 @@ pub async fn cache_active_preview() -> Result<AnalyzerCacheState, String> {
         "--codec".into(),
         codec,
     ];
+    if !cookie_browser.is_empty() && cookie_browser != "none" {
+        args.extend(["--cookie-browser".into(), cookie_browser]);
+    }
     if let Some(ff) = &bins.ffmpeg {
         args.extend(["--ffmpeg-bin".into(), ff.to_string_lossy().to_string()]);
     }
@@ -219,11 +233,15 @@ pub async fn cache_active_preview() -> Result<AnalyzerCacheState, String> {
     let v: Value = serde_json::from_str(json_line).map_err(|e| e.to_string())?;
     let cached_path = v["cachedVideoPath"].as_str().unwrap_or_default().to_string();
     let tags = v["shoreTags"].as_array().cloned().unwrap_or_default();
+    let cached_dur = v["duration"].as_f64().unwrap_or(0.0);
 
     if !cached_path.is_empty() {
         existing.cached_video_path = cached_path.clone();
         if let Some(obj) = existing.report.as_object_mut() {
             obj.insert("cachedVideoPath".into(), Value::String(cached_path));
+            if cached_dur > 0.0 && obj["duration"].as_f64().unwrap_or(0.0) <= 0.0 {
+                obj.insert("duration".into(), serde_json::json!(cached_dur));
+            }
             let existing_tags_empty = obj
                 .get("shoreTags")
                 .and_then(|x| x.as_array())
@@ -241,10 +259,11 @@ pub async fn cache_active_preview() -> Result<AnalyzerCacheState, String> {
     Ok(existing)
 }
 
-pub async fn refresh_cached_stats() -> Result<AnalyzerCacheState, String> {
+pub async fn refresh_cached_stats(cookie_browser: String) -> Result<AnalyzerCacheState, String> {
     let mut existing = load_analyzer_cache().ok_or_else(|| "No active analyzed URL.".to_string())?;
     let fresh = invoke_analyzer_worker(
         &existing.url,
+        &cookie_browser,
         true,
         None,
         Some(&existing.cached_video_path),
