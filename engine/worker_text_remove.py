@@ -262,6 +262,9 @@ def main() -> int:
             out = bgr
         cv2.imwrite(args.single_out, out)
         print(f"Single frame cleaned: boxes={len(polys)}, mask_px={int((mask > 0).sum())}", flush=True)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
         return 0
 
     if not args.input_dir:
@@ -280,11 +283,14 @@ def main() -> int:
 
     print(f"[PROGRESS] 2 | Scanning captions | Scanning {total} frame(s) for captions & text overlays...", flush=True)
 
-    # Pass 1: Detect per-frame masks + persistent corner watermark candidates
+    # Pass 1: Detect per-frame masks + persistent corner watermark candidates (skip OCR on near-identical frames)
     raw_masks: List[np.ndarray] = []
     corner_masks: List[np.ndarray] = []
     frame_shape = None
     any_text = False
+    prev_thumb: np.ndarray | None = None
+    prev_m: np.ndarray | None = None
+    prev_cm: np.ndarray | None = None
 
     for idx, fpath in enumerate(frames):
         bgr = cv2.imread(str(fpath), cv2.IMREAD_COLOR)
@@ -297,10 +303,25 @@ def main() -> int:
         if frame_shape is None:
             frame_shape = bgr.shape
         h, w = bgr.shape[:2]
-        polys = detect_text_polys(ocr_full, ocr_roi, bgr)
-        cpolys = detect_corner_watermark_polys(ocr_corner, bgr)
-        m = build_mask_from_polys(polys, w, h)
-        cm = build_mask_from_polys(cpolys, w, h)
+
+        thumb = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (160, 90), interpolation=cv2.INTER_AREA)
+        if prev_thumb is not None and prev_m is not None and prev_cm is not None:
+            diff = float(np.abs(thumb.astype(np.int16) - prev_thumb.astype(np.int16)).mean())
+            if diff < 1.35:
+                m = prev_m.copy()
+                cm = prev_cm.copy()
+            else:
+                polys = detect_text_polys(ocr_full, ocr_roi, bgr)
+                cpolys = detect_corner_watermark_polys(ocr_corner, bgr)
+                m = build_mask_from_polys(polys, w, h)
+                cm = build_mask_from_polys(cpolys, w, h)
+        else:
+            polys = detect_text_polys(ocr_full, ocr_roi, bgr)
+            cpolys = detect_corner_watermark_polys(ocr_corner, bgr)
+            m = build_mask_from_polys(polys, w, h)
+            cm = build_mask_from_polys(cpolys, w, h)
+
+        prev_thumb, prev_m, prev_cm = thumb, m, cm
         if m.max() > 0 or cm.max() > 0:
             any_text = True
         raw_masks.append(m)
@@ -377,6 +398,9 @@ def main() -> int:
         if idx == 0 or (idx + 1) % 4 == 0 or idx + 1 == total:
             pct = 42 + int(((idx + 1) / total) * 58)
             print(f"[PROGRESS] {pct} | Removing text overlays | Cleaned {idx + 1}/{total} frames", flush=True)
+
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
     return 0
 

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Film, FolderOpen, Gauge, ShieldCheck, Square, Upload, X } from 'lucide-react';
+import { Film, FolderOpen, Gauge, Square, Upload, X } from 'lucide-react';
 import { requiemApi } from '../api/tauri';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { VideoPreviewPlayer } from '../components/VideoPreviewPlayer';
@@ -23,7 +23,6 @@ interface EncoderViewProps {
   queuedCount: number;
   onStartEncoder: (req: EncoderRequest, title: string) => void;
   onCancelEncoder: (id: string) => void;
-  onSendToPatcher?: (filePath: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -73,7 +72,6 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
   queuedCount,
   onStartEncoder,
   onCancelEncoder,
-  onSendToPatcher,
   onNotify,
 }) => {
   const prefs = settings.uiPreferences.encoder;
@@ -377,18 +375,8 @@ export const EncoderView: React.FC<EncoderViewProps> = ({
                   onClick={() => void requiemApi.fs.revealFile(latestCompleted.outputPath!, latestCompleted.outputDir)}
                 >
                   <FolderOpen size={13} />
-                  <span>Reveal Output</span>
+                  <span>Open Folder</span>
                 </button>
-                {onSendToPatcher && (
-                  <button
-                    type="button"
-                    className="rq-btn-ghost"
-                    onClick={() => onSendToPatcher(latestCompleted.outputPath!)}
-                  >
-                    <ShieldCheck size={13} />
-                    <span>Send to Patcher</span>
-                  </button>
-                )}
               </div>
             )}
           </section>

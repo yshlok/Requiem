@@ -752,6 +752,31 @@ where
     }
 }
 
+fn cleanup_stale_svfi_temp_dirs() {
+    let cutoff = std::time::Duration::from_secs(3600);
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with("requiem_svfi_") {
+                        let old = p
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.elapsed().ok())
+                            .map(|age| age > cutoff)
+                            .unwrap_or(false);
+                        if old {
+                            let _ = std::fs::remove_dir_all(&p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn run_svfi_inner<F>(
     req: &SvfiRequest,
     settings: &AppSettings,
@@ -760,6 +785,7 @@ async fn run_svfi_inner<F>(
 where
     F: Fn(JobEvent) + Send + Sync + 'static,
 {
+    cleanup_stale_svfi_temp_dirs();
     let bins = resolve_binaries().await;
     let ffmpeg = bins
         .ffmpeg

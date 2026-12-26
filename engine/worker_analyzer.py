@@ -600,11 +600,34 @@ def extract_ytdlp_report(
     }
 
 
+def probe_local_video_codec(ffprobe_bin: str, file_path: Path) -> str:
+    try:
+        res = run_capture(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(file_path),
+            ],
+            timeout=8,
+        )
+        return res.stdout.strip().lower() if res.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
 def cache_playable_preview(
     url: str,
     report: Dict[str, Any],
     cache_dir: Path,
     ffmpeg_bin: str,
+    ffprobe_bin: str,
     ytdlp_bin: str,
     node_bin: str,
 ) -> str:
@@ -623,6 +646,7 @@ def cache_playable_preview(
     tmp_dest = cache_dir / f"preview_{h}.tmp.mp4"
     tmp_dest.unlink(missing_ok=True)
 
+    max_preview_bytes = 250 * 1024 * 1024
     preview_url = str(report.get("previewUrl") or report.get("bestDownloadUrl") or "")
     best_url = str(report.get("bestDownloadUrl") or "")
     stream_url = preview_url if preview_url.startswith("https://") else best_url
@@ -634,28 +658,32 @@ def cache_playable_preview(
                 stream_url,
                 headers={"User-Agent": UA_BROWSER, "Referer": "https://www.tiktok.com/"},
             )
+            downloaded = 0
             with urllib.request.urlopen(req, timeout=25) as resp, open(raw_tmp, "wb") as out_f:
                 while True:
                     chunk = resp.read(262144)
                     if not chunk:
                         break
+                    downloaded += len(chunk)
+                    if downloaded > max_preview_bytes:
+                        raise RuntimeError("Preview stream exceeds size guard")
                     out_f.write(chunk)
         except Exception:
             raw_tmp.unlink(missing_ok=True)
 
         if raw_tmp.is_file() and raw_tmp.stat().st_size > 10_000:
-            # Fast remux first (play_url is H.264 AAC MP4), transcoding only if stream isn't H.264
-            fast_copy = run_capture(
-                [ffmpeg_bin, "-y", "-v", "error", "-i", str(raw_tmp), "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp_dest)],
-                timeout=20,
-            )
-            codec = str((report.get("quality") or {}).get("codec") or "").lower()
-            need_transcode = stream_url == best_url and any(c in codec for c in ("hevc", "h265", "vp9", "av1"))
-            if not need_transcode and fast_copy.returncode == 0 and tmp_dest.is_file() and tmp_dest.stat().st_size > 10_000:
-                raw_tmp.unlink(missing_ok=True)
-                os.replace(tmp_dest, dest)
-                return str(dest)
-            tmp_dest.unlink(missing_ok=True)
+            actual_codec = probe_local_video_codec(ffprobe_bin, raw_tmp) or str((report.get("quality") or {}).get("codec") or "").lower()
+            need_transcode = any(c in actual_codec for c in ("hevc", "h265", "hev1", "hvc1", "vp9", "av1", "av01"))
+            if not need_transcode:
+                fast_copy = run_capture(
+                    [ffmpeg_bin, "-y", "-v", "error", "-i", str(raw_tmp), "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp_dest)],
+                    timeout=20,
+                )
+                if fast_copy.returncode == 0 and tmp_dest.is_file() and tmp_dest.stat().st_size > 10_000:
+                    raw_tmp.unlink(missing_ok=True)
+                    os.replace(tmp_dest, dest)
+                    return str(dest)
+                tmp_dest.unlink(missing_ok=True)
 
             # GPU NVENC fast transcode -> libx264 ultrafast fallback
             for v_enc in (
@@ -725,6 +753,10 @@ def main() -> int:
 
     args = parse_args()
     url = args.url.strip()
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or url.startswith("-"):
+        print("ERROR: Invalid URL scheme (only http/https supported).", file=sys.stderr)
+        return 1
     platform = detect_platform(url)
 
     try:
@@ -739,6 +771,7 @@ def main() -> int:
                 report=stub_report,
                 cache_dir=Path(args.cache_dir),
                 ffmpeg_bin=args.ffmpeg_bin,
+                ffprobe_bin=args.ffprobe_bin,
                 ytdlp_bin=args.ytdlp_bin,
                 node_bin=args.node_bin,
             )
@@ -775,6 +808,7 @@ def main() -> int:
                 report=report,
                 cache_dir=Path(args.cache_dir),
                 ffmpeg_bin=args.ffmpeg_bin,
+                ffprobe_bin=args.ffprobe_bin,
                 ytdlp_bin=args.ytdlp_bin,
                 node_bin=args.node_bin,
             )

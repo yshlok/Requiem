@@ -134,10 +134,7 @@ async fn invoke_analyzer_worker(
 }
 
 pub async fn analyze_url_and_cache(url: String) -> Result<AnalyzerCacheState, String> {
-    let trimmed = url.trim().to_string();
-    if trimmed.is_empty() {
-        return Err("Paste a video URL to analyze.".into());
-    }
+    let trimmed = downloader::validate_http_url(&url)?;
     // Phase 1: Return telemetry immediately (~1s) without blocking on preview video download
     let mut report = invoke_analyzer_worker(&trimmed, false, None, None).await?;
     if let Some(obj) = report.as_object_mut() {
@@ -326,7 +323,9 @@ pub async fn download_best_analyzed<F>(
 ) where
     F: Fn(JobEvent) + Send + Sync + 'static,
 {
-    let direct = direct_url.unwrap_or_default();
+    let direct = direct_url
+        .and_then(|u| downloader::validate_http_url(&u).ok())
+        .unwrap_or_default();
     if direct.starts_with("https://") {
         let bins = resolve_binaries().await;
         let Some(ffmpeg) = bins.ffmpeg else {

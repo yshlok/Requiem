@@ -141,6 +141,18 @@ fn height_cap(quality: &str) -> Option<u32> {
     }
 }
 
+pub(crate) fn validate_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.len() > 2048 {
+        return Err("Invalid URL.".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("Only http:// and https:// URLs are supported.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
 pub fn is_audio_request(quality: &str, format: &str) -> bool {
     quality == "audio" || matches!(format, "wav" | "flac" | "mp3" | "m4a")
 }
@@ -149,10 +161,7 @@ pub async fn inspect_media_url(
     raw_url: String,
     cookie_browser: String,
 ) -> Result<MediaInspectResult, String> {
-    let url = raw_url.trim().to_string();
-    if url.is_empty() {
-        return Err("Please paste a valid media URL.".into());
-    }
+    let url = validate_http_url(&raw_url)?;
 
     let bins = resolve_binaries().await;
     let yt_dlp = bins
@@ -175,7 +184,7 @@ pub async fn inspect_media_url(
     if !cookie_browser.is_empty() && cookie_browser != "none" {
         cmd.args(["--cookies-from-browser", &cookie_browser]);
     }
-    cmd.arg(&url);
+    cmd.args(["--", &url]);
 
     let out = cmd.output().await.map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -290,10 +299,22 @@ where
         return;
     }
 
+    let clean_url = match validate_http_url(&req.url) {
+        Ok(u) => u,
+        Err(msg) => {
+            emit(JobEvent {
+                stage: Some("Failed".into()),
+                error: Some(msg),
+                ..dl_event(&req.id, "failed")
+            });
+            return;
+        }
+    };
+
     emit(JobEvent {
         progress: Some(3.0),
         stage: Some("Connecting".into()),
-        log_line: Some(format!("Starting download for {}", req.url.trim())),
+        log_line: Some(format!("Starting download for {clean_url}")),
         ..dl_event(&req.id, "running")
     });
 
@@ -458,14 +479,15 @@ where
         ]);
     }
 
-    args.push(req.url.trim().to_string());
+    args.push("--".into());
+    args.push(clean_url.clone());
 
     let _ = has_dual_streams;
     emit(JobEvent {
         progress: Some(5.0),
         stage: Some("Extracting stream info".into()),
         output_dir: Some(out_dir.clone()),
-        log_line: Some(format!("$ yt-dlp {}", req.url.trim())),
+        log_line: Some(format!("$ yt-dlp {clean_url}")),
         ..dl_event(&req.id, "running")
     });
 
@@ -786,6 +808,15 @@ mod tests {
         assert!(is_audio_request("lossless", "wav"));
         assert!(is_audio_request("1080", "mp3"));
         assert!(!is_audio_request("1080", "mp4"));
+    }
+
+    #[test]
+    fn validate_http_url_rejects_unsafe_schemes_and_cli_flags() {
+        assert!(validate_http_url("https://www.tiktok.com/@user/video/123").is_ok());
+        assert!(validate_http_url("http://example.com/v.mp4").is_ok());
+        assert!(validate_http_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(validate_http_url("--exec=calc.exe").is_err());
+        assert!(validate_http_url("   ").is_err());
     }
 
     #[test]

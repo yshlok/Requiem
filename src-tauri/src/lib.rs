@@ -161,33 +161,71 @@ async fn prepare_video_preview_cmd(file_path: String) -> Result<String, String> 
 
 #[tauri::command]
 async fn read_media_bytes_cmd(file_path: String) -> Result<Vec<u8>, String> {
-    tokio::fs::read(&file_path).await.map_err(|e| e.to_string())
+    let norm = normalize_win_path(&file_path);
+    let p = Path::new(&norm);
+    let meta = tokio::fs::metadata(p).await.map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Target path is not a file.".into());
+    }
+    if meta.len() > 256 * 1024 * 1024 {
+        return Err("File exceeds 256 MB waveform buffer limit.".into());
+    }
+    tokio::fs::read(p).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn read_text_file_cmd(file_path: String) -> Result<String, String> {
-    tokio::fs::read_to_string(&file_path)
+    let norm = normalize_win_path(&file_path);
+    let meta = tokio::fs::metadata(&norm).await.map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
+        return Err("Invalid or oversized text file.".into());
+    }
+    tokio::fs::read_to_string(&norm)
         .await
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-async fn write_text_file_cmd(file_path: String, content: String) -> Result<(), String> {
-    tokio::fs::write(&file_path, content)
-        .await
-        .map_err(|e| e.to_string())
+fn read_clipboard_win32() -> String {
+    const CF_UNICODETEXT: u32 = 13;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd: *mut core::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut core::ffi::c_void;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(hmem: *mut core::ffi::c_void) -> *const u16;
+        fn GlobalUnlock(hmem: *mut core::ffi::c_void) -> i32;
+    }
+
+    // SAFETY: Win32 clipboard lock/unlock is strictly paired and bounded to null-terminated UTF-16 <= 32k chars.
+    unsafe {
+        if OpenClipboard(core::ptr::null_mut()) == 0 {
+            return String::new();
+        }
+        let mut text = String::new();
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if !handle.is_null() {
+            let ptr = GlobalLock(handle);
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < 32_768 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = core::slice::from_raw_parts(ptr, len);
+                text = String::from_utf16_lossy(slice).trim().to_string();
+                let _ = GlobalUnlock(handle);
+            }
+        }
+        let _ = CloseClipboard();
+        text
+    }
 }
 
 #[tauri::command]
 fn get_clipboard_text_cmd() -> String {
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
-        .creation_flags(binaries::CREATE_NO_WINDOW)
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => String::new(),
-    }
+    read_clipboard_win32()
 }
 
 #[tauri::command]
@@ -232,7 +270,10 @@ fn format_explorer_select_arg(raw_path: &str) -> String {
 
 #[tauri::command]
 fn open_folder_cmd(target_path: String) {
-    let norm = normalize_win_path(&target_path).replace('"', "");
+    let norm: String = normalize_win_path(&target_path)
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .collect();
     if norm.is_empty() {
         return;
     }
@@ -252,7 +293,7 @@ fn open_folder_cmd(target_path: String) {
         return;
     }
     let _ = std::process::Command::new("explorer.exe")
-        .raw_arg(format!("\"{dir_str}\""))
+        .arg(&dir_str)
         .creation_flags(binaries::CREATE_NO_WINDOW)
         .spawn();
 }
@@ -586,7 +627,6 @@ pub fn run() {
             prepare_video_preview_cmd,
             read_media_bytes_cmd,
             read_text_file_cmd,
-            write_text_file_cmd,
             get_clipboard_text_cmd,
             pick_directory_cmd,
             pick_media_file_cmd,

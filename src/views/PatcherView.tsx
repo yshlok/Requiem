@@ -351,7 +351,7 @@ export const PatcherView: React.FC<PatcherViewProps> = ({
                   onClick={() => void requiemApi.fs.revealFile(latestCompleted.outputPath!, latestCompleted.outputDir)}
                 >
                   <FolderOpen size={13} />
-                  <span>Reveal Output</span>
+                  <span>Open Folder</span>
                 </button>
               </div>
             )}

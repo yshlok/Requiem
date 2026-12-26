@@ -24,9 +24,6 @@ interface QueueViewProps {
   onRemoveJob: (id: string) => void;
   onClearCompleted: () => void;
   onSendToVocalRemover: (filePath: string) => void;
-  onSendToSvfi: (filePath: string) => void;
-  onSendToPatcher: (filePath: string) => void;
-  onSendToEncoder: (filePath: string) => void;
   onLoadStemsInPlayer: (job: QueueJob) => void;
 }
 
@@ -61,9 +58,6 @@ export const QueueView: React.FC<QueueViewProps> = ({
   onRemoveJob,
   onClearCompleted,
   onSendToVocalRemover,
-  onSendToSvfi,
-  onSendToPatcher,
-  onSendToEncoder,
   onLoadStemsInPlayer,
 }) => {
   const filtered = useMemo(() => {
@@ -260,40 +254,14 @@ export const QueueView: React.FC<QueueViewProps> = ({
                 ) : (
                   <>
                     {job.status === 'completed' && job.outputPath && job.kind !== 'separation' && (
-                      <>
-                        <button
-                          type="button"
-                          className="rq-btn-ghost"
-                          onClick={() => onSendToSvfi(job.outputPath!)}
-                          title="Send to Interpolation"
-                        >
-                          <Sparkles size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className="rq-btn-ghost"
-                          onClick={() => onSendToPatcher(job.outputPath!)}
-                          title="Send to Patcher"
-                        >
-                          <ShieldCheck size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className="rq-btn-ghost"
-                          onClick={() => onSendToEncoder(job.outputPath!)}
-                          title="Send to Encoder"
-                        >
-                          <Gauge size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className="rq-btn-ghost"
-                          onClick={() => onSendToVocalRemover(job.outputPath!)}
-                          title="Send to Vocal Remover"
-                        >
-                          <AudioLines size={14} />
-                        </button>
-                      </>
+                      <button
+                        type="button"
+                        className="rq-btn-ghost"
+                        onClick={() => onSendToVocalRemover(job.outputPath!)}
+                        title="Send to Vocal Remover"
+                      >
+                        <AudioLines size={14} />
+                      </button>
                     )}
 
                     {job.kind === 'separation' &&

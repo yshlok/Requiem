@@ -102,8 +102,6 @@ export const requiemApi = {
     revealFile: (filePath: string, fallbackDir?: string) =>
       invoke<void>('reveal_file_cmd', { filePath, fallbackDir }),
     readTextFile: (filePath: string) => invoke<string>('read_text_file_cmd', { filePath }),
-    writeTextFile: (filePath: string, content: string) =>
-      invoke<void>('write_text_file_cmd', { filePath, content }),
   },
   voices: {
     list: () => invoke<VoiceProfile[]>('list_voice_profiles_cmd'),

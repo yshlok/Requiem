@@ -4,6 +4,14 @@
   box-sizing: border-box;
   margin: 0;
   padding: 0;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+*::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 html,
@@ -54,25 +62,6 @@ button:disabled {
 .mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-}
-
-/* Custom Monochrome Scrollbars */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-::-webkit-scrollbar-thumb {
-  background: var(--bg-active);
-  border-radius: var(--radius-full);
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: #404040;
 }
 
 /* Borderless Tonal Elevation Primitives */
@@ -1057,6 +1046,7 @@ input[type='range'].rq-slider:focus-visible,
 /* Preview Stage */
 .rq-preview-stage {
   width: 100%;
+  aspect-ratio: 16 / 9;
   background-color: var(--bg-void);
   border-radius: var(--radius-control);
   overflow: hidden;

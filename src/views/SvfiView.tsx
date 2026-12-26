@@ -5,8 +5,6 @@ import {
   Film,
   FolderOpen,
   FolderPlus,
-  Gauge,
-  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -43,8 +41,6 @@ interface SvfiViewProps {
   queuedCount: number;
   onStartSvfi: (req: SvfiRequest, fileName: string) => void;
   onCancelSvfi: (id: string) => void;
-  onSendToEncoder?: (filePath: string) => void;
-  onSendToPatcher?: (filePath: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -139,8 +135,6 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
   queuedCount,
   onStartSvfi,
   onCancelSvfi,
-  onSendToEncoder,
-  onSendToPatcher,
   onNotify,
 }) => {
   const prefs = settings.uiPreferences.svfi;
@@ -708,28 +702,8 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
                   onClick={() => void requiemApi.fs.revealFile(latestCompleted.outputPath!, latestCompleted.outputDir)}
                 >
                   <FolderOpen size={13} />
-                  <span>Reveal Output</span>
+                  <span>Open Folder</span>
                 </button>
-                {onSendToEncoder && (
-                  <button
-                    type="button"
-                    className="rq-btn-ghost"
-                    onClick={() => onSendToEncoder(latestCompleted.outputPath!)}
-                  >
-                    <Gauge size={13} />
-                    <span>Encode</span>
-                  </button>
-                )}
-                {onSendToPatcher && (
-                  <button
-                    type="button"
-                    className="rq-btn-ghost"
-                    onClick={() => onSendToPatcher(latestCompleted.outputPath!)}
-                  >
-                    <ShieldCheck size={13} />
-                    <span>Patch</span>
-                  </button>
-                )}
               </div>
             )}
           </section>

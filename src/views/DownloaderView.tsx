@@ -4,16 +4,12 @@ import {
   ChevronDown,
   ChevronUp,
   Clipboard,
-  Copy,
   Download,
   FolderOpen,
-  Gauge,
   Layers,
   Link2,
   Plus,
   Search,
-  ShieldCheck,
-  Sparkles,
   Square,
   X,
 } from 'lucide-react';
@@ -41,9 +37,6 @@ interface DownloaderViewProps {
   onUpdateQueuedFormat: (id: string, format: DownloadFormat) => void;
   onCancelDownload: (id: string) => void;
   onSendToVocalRemover: (filePath: string) => void;
-  onSendToSvfi?: (filePath: string) => void;
-  onSendToPatcher?: (filePath: string) => void;
-  onSendToEncoder?: (filePath: string) => void;
   onNotify: (message: string) => void;
 }
 
@@ -87,9 +80,6 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
   onUpdateQueuedFormat,
   onCancelDownload,
   onSendToVocalRemover,
-  onSendToSvfi,
-  onSendToPatcher,
-  onSendToEncoder,
   onNotify,
 }) => {
   const [url, setUrl] = useState('');
@@ -504,46 +494,13 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
 
                 {shownJob?.status === 'completed' && shownJob.outputPath && (
                   <>
-                    {onSendToSvfi && (
-                      <button
-                        type="button"
-                        className="rq-btn-ghost"
-                        onClick={() => onSendToSvfi(shownJob.outputPath!)}
-                        title="Send to Interpolation"
-                      >
-                        <Sparkles size={13} />
-                        <span>Interpolate</span>
-                      </button>
-                    )}
-                    {onSendToEncoder && (
-                      <button
-                        type="button"
-                        className="rq-btn-ghost"
-                        onClick={() => onSendToEncoder(shownJob.outputPath!)}
-                        title="Send to Encoder"
-                      >
-                        <Gauge size={13} />
-                        <span>Encode</span>
-                      </button>
-                    )}
-                    {onSendToPatcher && (
-                      <button
-                        type="button"
-                        className="rq-btn-ghost"
-                        onClick={() => onSendToPatcher(shownJob.outputPath!)}
-                        title="Send to Patcher"
-                      >
-                        <ShieldCheck size={13} />
-                        <span>Patch</span>
-                      </button>
-                    )}
                     <button
                       type="button"
                       className="rq-btn-ghost"
                       onClick={() => onSendToVocalRemover(shownJob.outputPath!)}
                     >
-                      <AudioLines size={13} />
-                      <span>Vocals</span>
+                      <AudioLines size={14} />
+                      <span>Vocal Remover</span>
                     </button>
                     <button
                       type="button"
@@ -552,19 +509,8 @@ export const DownloaderView: React.FC<DownloaderViewProps> = ({
                         void requiemApi.fs.revealFile(shownJob.outputPath!, shownJob.outputDir)
                       }
                     >
-                      <FolderOpen size={13} />
-                      <span>Reveal</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="rq-btn-ghost"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(shownJob.outputPath!);
-                        onNotify('File path copied');
-                      }}
-                      title="Copy file path"
-                    >
-                      <Copy size={13} />
+                      <FolderOpen size={14} />
+                      <span>Open Folder</span>
                     </button>
                   </>
                 )}

@@ -501,18 +501,6 @@ export const App: React.FC = () => {
                   setIncomingVocalFile(p);
                   handleSelectView('vocal-remover');
                 }}
-                onSendToSvfi={(p) => {
-                  setIncomingSvfiFile(p);
-                  handleSelectView('svfi');
-                }}
-                onSendToPatcher={(p) => {
-                  setIncomingPatcherFile(p);
-                  handleSelectView('patcher');
-                }}
-                onSendToEncoder={(p) => {
-                  setIncomingEncoderFile(p);
-                  handleSelectView('encoder');
-                }}
                 onNotify={(msg) => pushToast(msg)}
               />
             )}
@@ -529,14 +517,6 @@ export const App: React.FC = () => {
                 queuedCount={svfiQueuedCount}
                 onStartSvfi={handleStartSvfi}
                 onCancelSvfi={(id) => void requiemApi.jobs.cancelSvfi(id)}
-                onSendToEncoder={(p) => {
-                  setIncomingEncoderFile(p);
-                  handleSelectView('encoder');
-                }}
-                onSendToPatcher={(p) => {
-                  setIncomingPatcherFile(p);
-                  handleSelectView('patcher');
-                }}
                 onNotify={(msg) => pushToast(msg)}
               />
             )}
@@ -567,10 +547,6 @@ export const App: React.FC = () => {
                 queuedCount={encoderQueuedCount}
                 onStartEncoder={handleStartEncoder}
                 onCancelEncoder={(id) => void requiemApi.jobs.cancelEncoder(id)}
-                onSendToPatcher={(p) => {
-                  setIncomingPatcherFile(p);
-                  handleSelectView('patcher');
-                }}
                 onNotify={(msg) => pushToast(msg)}
               />
             )}
@@ -654,18 +630,6 @@ export const App: React.FC = () => {
                 onSendToVocalRemover={(p) => {
                   setIncomingVocalFile(p);
                   handleSelectView('vocal-remover');
-                }}
-                onSendToSvfi={(p) => {
-                  setIncomingSvfiFile(p);
-                  handleSelectView('svfi');
-                }}
-                onSendToPatcher={(p) => {
-                  setIncomingPatcherFile(p);
-                  handleSelectView('patcher');
-                }}
-                onSendToEncoder={(p) => {
-                  setIncomingEncoderFile(p);
-                  handleSelectView('encoder');
                 }}
                 onLoadStemsInPlayer={(job) => {
                   setLoadedStems({
