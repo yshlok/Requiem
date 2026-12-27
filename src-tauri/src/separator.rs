@@ -1,11 +1,11 @@
-use crate::binaries::{kill_process_tree, resolve_binaries, CREATE_NO_WINDOW};
+use crate::binaries::{kill_process_tree, read_lossy_line, resolve_binaries, CREATE_NO_WINDOW};
 use crate::models::{AppSettings, JobEvent, SeparationRequest};
 use once_cell::sync::Lazy;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Mutex;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::Command;
 
 static ACTIVE_SEPARATIONS: Lazy<Mutex<HashMap<String, u32>>> =
@@ -121,7 +121,9 @@ where
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.args(&args);
     cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.env("PYTHONUNBUFFERED", "1");
     cmd.env("PATH", new_path);
+    cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
@@ -161,8 +163,9 @@ where
     if let Some(out) = stdout {
         let tx_out = tx.clone();
         tokio::spawn(async move {
-            let mut reader = BufReader::new(out).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let mut r = BufReader::new(out);
+            let mut buf = Vec::new();
+            while let Some(line) = read_lossy_line(&mut r, &mut buf).await {
                 let _ = tx_out.send((line, false));
             }
         });
@@ -170,8 +173,9 @@ where
     if let Some(err) = stderr {
         let tx_err = tx.clone();
         tokio::spawn(async move {
-            let mut reader = BufReader::new(err).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let mut r = BufReader::new(err);
+            let mut buf = Vec::new();
+            while let Some(line) = read_lossy_line(&mut r, &mut buf).await {
                 let _ = tx_err.send((line, true));
             }
         });

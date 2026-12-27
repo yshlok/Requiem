@@ -219,6 +219,11 @@ def save_frame(args: Tuple[Path, np.ndarray, bool]) -> None:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     args = parse_args()
     in_dir = Path(args.input_dir)
     out_dir = Path(args.output_dir)

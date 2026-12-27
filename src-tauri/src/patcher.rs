@@ -1,11 +1,11 @@
-use crate::binaries::{kill_process_tree, resolve_binaries, CREATE_NO_WINDOW};
+use crate::binaries::{kill_process_tree, read_lossy_line, resolve_binaries, CREATE_NO_WINDOW};
 use crate::models::{AppSettings, JobEvent, PatcherRequest};
 use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::Command;
 
 static PATCHER_QUEUE_LOCK: Lazy<tokio::sync::Mutex<()>> =
@@ -185,6 +185,8 @@ where
 
     let mut cmd = Command::new(python);
     cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.env("PYTHONUNBUFFERED", "1");
     cmd.args([
         "-u",
         worker_script.to_string_lossy().as_ref(),
@@ -201,6 +203,7 @@ where
         "--ffprobe-bin",
         ffprobe.to_string_lossy().as_ref(),
     ]);
+    cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
@@ -219,8 +222,9 @@ where
     let err_fut = tokio::spawn(async move {
         let mut lines = Vec::new();
         if let Some(e) = stderr {
-            let mut r = BufReader::new(e).lines();
-            while let Ok(Some(l)) = r.next_line().await {
+            let mut r = BufReader::new(e);
+            let mut buf = Vec::new();
+            while let Some(l) = read_lossy_line(&mut r, &mut buf).await {
                 lines.push(l);
             }
         }
@@ -228,8 +232,9 @@ where
     });
 
     if let Some(out) = stdout {
-        let mut r = BufReader::new(out).lines();
-        while let Ok(Some(line)) = r.next_line().await {
+        let mut r = BufReader::new(out);
+        let mut buf = Vec::new();
+        while let Some(line) = read_lossy_line(&mut r, &mut buf).await {
             if CANCELLED_PATCHER
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

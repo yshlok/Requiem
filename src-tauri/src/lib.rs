@@ -493,12 +493,9 @@ async fn cancel_studio_cmd(id: String) -> bool {
 #[tauri::command]
 fn start_svfi_cmd(app: AppHandle, req: SvfiRequest) {
     let cfg = settings_snapshot();
-    tauri::async_runtime::spawn(async move {
-        let app_clone = app.clone();
-        svfi::run_svfi_job(req, cfg, move |ev| {
-            emit_job(&app_clone, ev);
-        })
-        .await;
+    let app_clone = app.clone();
+    svfi::enqueue_svfi_job(req, cfg, move |ev| {
+        emit_job(&app_clone, ev);
     });
 }
 
@@ -598,6 +595,7 @@ fn delete_voice_profile_cmd(id: String) -> bool {
 #[tauri::command]
 fn list_videos_in_folder_cmd(dir_path: String) -> Vec<String> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let exts = ["mp4", "mov", "mkv", "avi", "webm", "m4v", "flv", "ts"];
     if let Ok(rd) = std::fs::read_dir(&dir_path) {
         for ent in rd.flatten() {
@@ -605,13 +603,16 @@ fn list_videos_in_folder_cmd(dir_path: String) -> Vec<String> {
             if p.is_file() {
                 if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
                     if exts.contains(&ext.to_lowercase().as_str()) {
-                        out.push(p.to_string_lossy().to_string());
+                        let s = p.to_string_lossy().to_string();
+                        if seen.insert(s.to_ascii_lowercase()) {
+                            out.push(s);
+                        }
                     }
                 }
             }
         }
     }
-    out.sort();
+    out.sort_by(|a, b| binaries::natural_cmp(a, b));
     out
 }
 

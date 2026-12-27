@@ -234,6 +234,11 @@ def inpaint_frame_lama(
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     args = parse_args()
     if not Path(args.lama_model).exists():
         print(f"ERROR: LaMa model not found: {args.lama_model}", file=sys.stderr)

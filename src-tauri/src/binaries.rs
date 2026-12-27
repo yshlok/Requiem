@@ -6,6 +6,63 @@ use tokio::process::Command;
 
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+/// Reads a single `\n`-delimited line from a child pipe without aborting on non-UTF-8 bytes.
+pub async fn read_lossy_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> Option<String> {
+    use tokio::io::AsyncBufReadExt;
+    buf.clear();
+    match reader.read_until(b'\n', buf).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => {
+            while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                buf.pop();
+            }
+            Some(String::from_utf8_lossy(buf).into_owned())
+        }
+    }
+}
+
+/// Natural Explorer-style case-insensitive comparator (e.g. `a1` < `a2` < `a10` < `a56`).
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let mut ni = i;
+            while ni < ab.len() && ab[ni].is_ascii_digit() {
+                ni += 1;
+            }
+            let mut nj = j;
+            while nj < bb.len() && bb[nj].is_ascii_digit() {
+                nj += 1;
+            }
+            let sa = &a[i..ni];
+            let sb = &b[j..nj];
+            let ta = sa.trim_start_matches('0');
+            let tb = sb.trim_start_matches('0');
+            let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)).then_with(|| sa.len().cmp(&sb.len()));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            i = ni;
+            j = nj;
+        } else {
+            let ca = ab[i].to_ascii_lowercase();
+            let cb = bb[j].to_ascii_lowercase();
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    ab.len().cmp(&bb.len())
+}
+
 #[derive(Debug, Clone)]
 pub struct BinaryPaths {
     pub yt_dlp: Option<PathBuf>,
@@ -605,4 +662,29 @@ pub async fn kill_process_tree(pid: u32) {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_cmp_orders_numeric_stems_like_explorer() {
+        let mut names = vec!["a10.avi", "a2.avi", "a1.avi", "a56.avi", "a13.avi", "a9.avi"];
+        names.sort_by(|x, y| natural_cmp(x, y));
+        assert_eq!(names, vec!["a1.avi", "a2.avi", "a9.avi", "a10.avi", "a13.avi", "a56.avi"]);
+    }
+
+    #[tokio::test]
+    async fn read_lossy_line_survives_invalid_utf8_bytes() {
+        let data = b"[PROGRESS] 3|RIFE|RTX 5060 \xb7 scale=1\n[PROGRESS] 6.3|Interpolating|Frame 10/291\r\n";
+        let mut reader = tokio::io::BufReader::new(&data[..]);
+        let mut buf = Vec::new();
+        let line1 = read_lossy_line(&mut reader, &mut buf).await.expect("first line");
+        let line2 = read_lossy_line(&mut reader, &mut buf).await.expect("second line");
+        let eof = read_lossy_line(&mut reader, &mut buf).await;
+        assert!(line1.starts_with("[PROGRESS] 3|RIFE|RTX 5060"));
+        assert_eq!(line2, "[PROGRESS] 6.3|Interpolating|Frame 10/291");
+        assert!(eof.is_none());
+    }
 }

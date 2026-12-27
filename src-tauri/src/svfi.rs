@@ -1,14 +1,26 @@
-use crate::binaries::{kill_process_tree, probe_media_file, resolve_binaries, CREATE_NO_WINDOW};
+use crate::binaries::{
+    kill_process_tree, probe_media_file, read_lossy_line, resolve_binaries, CREATE_NO_WINDOW,
+};
 use crate::models::{AppSettings, JobEvent, SvfiRequest};
 use once_cell::sync::Lazy;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::sync::{Arc, Mutex};
+use tokio::io::BufReader;
 use tokio::process::Command;
 
-static SVFI_QUEUE_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+type SvfiEmitter = Arc<dyn Fn(JobEvent) + Send + Sync>;
+
+struct QueuedSvfiJob {
+    req: SvfiRequest,
+    settings: AppSettings,
+    emit: SvfiEmitter,
+}
+
+static SVFI_FIFO_QUEUE: Lazy<Mutex<VecDeque<QueuedSvfiJob>>> =
+    Lazy::new(|| Mutex::new(VecDeque::new()));
+static SVFI_DRAINER_ACTIVE: Lazy<Mutex<bool>> = Lazy::new(|| Mutex::new(false));
 static ACTIVE_SVFI_PID: Lazy<Mutex<HashMap<String, u32>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static CANCELLED_SVFI: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
@@ -18,6 +30,46 @@ struct TempGuard(PathBuf);
 impl Drop for TempGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct StagedOutputGuard(Option<PathBuf>);
+
+impl StagedOutputGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn commit(&mut self, final_target: &Path) -> Result<(), String> {
+        let Some(staged) = self.0.as_ref() else {
+            return Err("Missing staged output path.".into());
+        };
+        if !staged.exists() {
+            return Err("Interpolation finished without writing output.".into());
+        }
+        if staged.is_file() {
+            let sz = std::fs::metadata(staged).map(|m| m.len()).unwrap_or(0);
+            if sz <= 4096 {
+                return Err("Interpolation output was truncated or empty.".into());
+            }
+        }
+        if let Err(e) = std::fs::rename(staged, final_target) {
+            return Err(format!("Failed to finalize output file: {e}"));
+        }
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for StagedOutputGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(p);
+            } else if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
     }
 }
 
@@ -164,6 +216,7 @@ async fn run_command_tracked(
     let mut cmd = Command::new(exe);
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.args(args);
+    cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
@@ -588,8 +641,11 @@ where
 {
     let mut cmd = Command::new(spec.python);
     cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.env("PYTHONUNBUFFERED", "1");
     cmd.arg("-u").arg(spec.script.to_string_lossy().as_ref());
     cmd.args(spec.args);
+    cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
@@ -608,8 +664,9 @@ where
     let err_fut = tokio::spawn(async move {
         let mut lines = Vec::new();
         if let Some(e) = stderr {
-            let mut r = BufReader::new(e).lines();
-            while let Ok(Some(l)) = r.next_line().await {
+            let mut r = BufReader::new(e);
+            let mut buf = Vec::new();
+            while let Some(l) = read_lossy_line(&mut r, &mut buf).await {
                 lines.push(l);
             }
         }
@@ -617,8 +674,9 @@ where
     });
 
     if let Some(out) = stdout {
-        let mut r = BufReader::new(out).lines();
-        while let Ok(Some(line)) = r.next_line().await {
+        let mut r = BufReader::new(out);
+        let mut buf = Vec::new();
+        while let Some(line) = read_lossy_line(&mut r, &mut buf).await {
             if CANCELLED_SVFI
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -681,73 +739,128 @@ where
     Ok(())
 }
 
-pub async fn run_svfi_job<F>(req: SvfiRequest, settings: AppSettings, emit: F)
+pub fn enqueue_svfi_job<F>(req: SvfiRequest, settings: AppSettings, emit: F)
 where
     F: Fn(JobEvent) + Send + Sync + 'static,
 {
-    emit(make_event(
+    let emit_arc: SvfiEmitter = Arc::new(emit);
+    (emit_arc)(make_event(
         &req.id,
         "queued",
         Some(0.0),
         Some("Queued"),
-        Some("Waiting in Interpolation queue...".into()),
+        Some("Queued in Interpolation FIFO...".into()),
     ));
 
-    let _queue_guard = SVFI_QUEUE_LOCK.lock().await;
-
-    if CANCELLED_SVFI
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&req.id)
     {
-        emit(make_event(
-            &req.id,
-            "cancelled",
-            None,
-            Some("Cancelled"),
-            Some("Cancelled before start.".into()),
-        ));
-        return;
+        let mut q = SVFI_FIFO_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        q.push_back(QueuedSvfiJob {
+            req,
+            settings,
+            emit: emit_arc,
+        });
     }
 
-    let result = run_svfi_inner(&req, &settings, &emit).await;
-    CANCELLED_SVFI
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&req.id);
-    ACTIVE_SVFI_PID
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&req.id);
+    let should_spawn = {
+        let mut active = SVFI_DRAINER_ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *active {
+            false
+        } else {
+            *active = true;
+            true
+        }
+    };
 
-    if let Err(err_msg) = result {
-        if err_msg.contains("Cancelled by user") {
-            emit(make_event(
-                &req.id,
+    if should_spawn {
+        tauri::async_runtime::spawn(async move {
+            drain_svfi_queue().await;
+        });
+    }
+}
+
+async fn drain_svfi_queue() {
+    loop {
+        let next = {
+            let mut q = SVFI_FIFO_QUEUE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.pop_front()
+        };
+
+        let Some(job) = next else {
+            let mut active = SVFI_DRAINER_ACTIVE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let q = SVFI_FIFO_QUEUE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if q.is_empty() {
+                *active = false;
+                return;
+            }
+            continue;
+        };
+
+        if CANCELLED_SVFI
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job.req.id)
+        {
+            (job.emit)(make_event(
+                &job.req.id,
                 "cancelled",
                 None,
                 Some("Cancelled"),
-                Some("Interpolation job cancelled.".into()),
+                Some("Cancelled before start.".into()),
             ));
-        } else {
-            emit(JobEvent {
-                id: req.id.clone(),
-                kind: "svfi".into(),
-                status: "failed".into(),
-                progress: None,
-                stage: Some("Failed".into()),
-                speed: None,
-                eta: None,
-                size_text: None,
-                output_path: None,
-                output_dir: None,
-                vocals_path: None,
-                instrumental_path: None,
-                extra_json: None,
-                error: Some(err_msg.clone()),
-                log_line: Some(format!("ERROR: {err_msg}")),
-                ..Default::default()
-            });
+            continue;
+        }
+
+        let emit_arc = Arc::clone(&job.emit);
+        let emit_cb = move |ev: JobEvent| (emit_arc)(ev);
+        let result = run_svfi_inner(&job.req, &job.settings, &emit_cb).await;
+        CANCELLED_SVFI
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job.req.id);
+        ACTIVE_SVFI_PID
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job.req.id);
+
+        if let Err(err_msg) = result {
+            if err_msg.contains("Cancelled by user") {
+                (job.emit)(make_event(
+                    &job.req.id,
+                    "cancelled",
+                    None,
+                    Some("Cancelled"),
+                    Some("Interpolation job cancelled.".into()),
+                ));
+            } else {
+                (job.emit)(JobEvent {
+                    id: job.req.id.clone(),
+                    kind: "svfi".into(),
+                    status: "failed".into(),
+                    progress: None,
+                    stage: Some("Failed".into()),
+                    speed: None,
+                    eta: None,
+                    size_text: None,
+                    output_path: None,
+                    output_dir: None,
+                    vocals_path: None,
+                    instrumental_path: None,
+                    extra_json: None,
+                    error: Some(err_msg.clone()),
+                    log_line: Some(format!("ERROR: {err_msg}")),
+                    ..Default::default()
+                });
+            }
         }
     }
 }
@@ -970,7 +1083,9 @@ where
             if let Some((enc_name, v_args)) =
                 probe_working_encoder(&ffmpeg, even_w, even_h, attempts).await
             {
-                let output_target = unique_output_path(&out_dir, &file_stem, ext, false);
+                let staged_target = out_dir.join(format!(".requiem_tmp_{}.{ext}", req.id));
+                let _ = std::fs::remove_file(&staged_target);
+                let mut stage_guard = StagedOutputGuard::new(staged_target.clone());
 
                 let mut dec_args = dec_in_args.clone();
                 dec_args.extend([
@@ -1081,7 +1196,7 @@ where
                     }
                 }
 
-                enc_args.push(output_target.to_string_lossy().to_string());
+                enc_args.push(staged_target.to_string_lossy().to_string());
 
                 let est_src_frames = if trim_lookahead_used {
                     trim_target_count + 1
@@ -1114,10 +1229,9 @@ where
                     Some(8.0),
                     Some(&format!("RIFE {} ({}x)", chosen_model_name, factor)),
                     Some(format!(
-                        "Streaming CUDA {} ({enc_name}, enhance={}) -> {}",
+                        "Streaming CUDA {} ({enc_name}, enhance={})",
                         chosen_model_name,
-                        use_enhance,
-                        output_target.display()
+                        use_enhance
                     )),
                 ));
 
@@ -1158,6 +1272,8 @@ where
                 )
                 .await?;
 
+                let output_target = unique_output_path(&out_dir, &file_stem, ext, false);
+                stage_guard.commit(&output_target)?;
                 let out_str = output_target.to_string_lossy().to_string();
                 emit(JobEvent {
                     id: req.id.clone(),
@@ -1726,10 +1842,18 @@ where
     let fps_str = format_fps_label(target_fps);
     let file_stem = format!("{clip_stem}-{factor}x-SVFI-{fps_str}fps");
 
-    let output_target = unique_output_path(&out_dir, &file_stem, ext, is_seq);
+    let staged_target = if is_seq {
+        out_dir.join(format!(".requiem_tmp_{}_seq", req.id))
+    } else {
+        out_dir.join(format!(".requiem_tmp_{}.{ext}", req.id))
+    };
     if is_seq {
-        std::fs::create_dir_all(&output_target).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&staged_target);
+        std::fs::create_dir_all(&staged_target).map_err(|e| e.to_string())?;
+    } else {
+        let _ = std::fs::remove_file(&staged_target);
     }
+    let mut stage_guard = StagedOutputGuard::new(staged_target.clone());
 
     emit(make_event(
         &req.id,
@@ -1737,8 +1861,7 @@ where
         Some(88.0),
         Some("Encoding final output"),
         Some(format!(
-            "Encoding {final_frame_count} CFR frames @ {fps_str} fps ({chosen_model_name}) -> {}",
-            output_target.display()
+            "Encoding {final_frame_count} CFR frames @ {fps_str} fps ({chosen_model_name})..."
         )),
     ));
 
@@ -1872,13 +1995,13 @@ where
 
         if is_seq {
             args.push(
-                output_target
+                staged_target
                     .join(format!("%08d.{ext}"))
                     .to_string_lossy()
                     .to_string(),
             );
         } else {
-            args.push(output_target.to_string_lossy().to_string());
+            args.push(staged_target.to_string_lossy().to_string());
         }
 
         let (ok_enc, err_enc) = run_command_tracked(&req.id, &ffmpeg, &args).await?;
@@ -1911,6 +2034,8 @@ where
         });
     }
 
+    let output_target = unique_output_path(&out_dir, &file_stem, ext, is_seq);
+    stage_guard.commit(&output_target)?;
     let out_str = output_target.to_string_lossy().to_string();
     emit(JobEvent {
         id: req.id.clone(),
@@ -2038,5 +2163,31 @@ mod tests {
         let (uncapped_f, _, uncapped_fps, _) = compute_effective_factor_and_fps(60.0, &req);
         assert_eq!(uncapped_f, 10);
         assert!((uncapped_fps - 600.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn staged_output_guard_cleans_up_on_failure_and_commits_on_success() {
+        let tmp = std::env::temp_dir().join("rq_stage_guard_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create test temp dir");
+
+        let staged_fail = tmp.join(".requiem_tmp_fail.mp4");
+        std::fs::write(&staged_fail, vec![1u8; 8192]).expect("write staged fail");
+        {
+            let _g = StagedOutputGuard::new(staged_fail.clone());
+        }
+        assert!(!staged_fail.exists(), "staged partial file must be removed on drop");
+
+        let staged_ok = tmp.join(".requiem_tmp_ok.mp4");
+        let final_ok = tmp.join("a13-10x-SVFI-600fps.mp4");
+        std::fs::write(&staged_ok, vec![2u8; 8192]).expect("write staged ok");
+        {
+            let mut g = StagedOutputGuard::new(staged_ok.clone());
+            g.commit(&final_ok).expect("commit staged file");
+        }
+        assert!(!staged_ok.exists());
+        assert!(final_ok.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

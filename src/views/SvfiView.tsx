@@ -323,12 +323,13 @@ export const SvfiView: React.FC<SvfiViewProps> = ({
         onNotify('Pick a folder containing video clips first.');
         return;
       }
+      const uniqueVideos = Array.from(new Set(folderVideos));
       const prefix = clipName.trim() ? `${sanitizeClipName(clipName)}-` : '';
-      folderVideos.forEach((videoPath) => {
+      uniqueVideos.forEach((videoPath) => {
         const name = `${prefix}${basenameNoExt(videoPath)}`;
         onStartSvfi(makeRequest(videoPath, name, false), `${name} (${activeFactor}x)`);
       });
-      onNotify(`Queued ${folderVideos.length} clip(s) from folder`);
+      onNotify(`Queued ${uniqueVideos.length} clip(s) from folder`);
       return;
     }
 

@@ -331,11 +331,20 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def _configure_utf8_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def _create_no_window_flags() -> int:
     return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
 
 
 def run_streaming_pipe(args: argparse.Namespace) -> int:
+    _configure_utf8_streams()
     with open(args.pipe_config, "r", encoding="utf-8") as fh:
         cfg = json.load(fh)
 
@@ -381,7 +390,7 @@ def run_streaming_pipe(args: argparse.Namespace) -> int:
     gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
     enh_tag = " + OpenProteus" if args.enhance else ""
     print(
-        f"[PROGRESS] 3|RIFE {args.model}{enh_tag}|{gpu_name} · scale={scale:g} · live pipe",
+        f"[PROGRESS] 3|RIFE {args.model}{enh_tag}|{gpu_name} | scale={scale:g} | live pipe",
         flush=True,
     )
 
@@ -390,6 +399,7 @@ def run_streaming_pipe(args: argparse.Namespace) -> int:
 
     dec_proc = subprocess.Popen(
         [ffmpeg_bin, "-v", "error", *decode_args],
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         bufsize=frame_bytes * 2,
@@ -398,6 +408,7 @@ def run_streaming_pipe(args: argparse.Namespace) -> int:
     enc_proc = subprocess.Popen(
         [ffmpeg_bin, "-v", "error", *encode_args],
         stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         bufsize=frame_bytes * 2,
         creationflags=flags,
@@ -586,6 +597,12 @@ def run_streaming_pipe(args: argparse.Namespace) -> int:
         err_e = (enc_proc.stderr.read().decode("utf-8", errors="replace") if enc_proc.stderr else "").strip()
         raise RuntimeError(err_e or "FFmpeg encode failed during streaming RIFE.")
 
+    expected_frames = max(1, (src_count - 1) * factor + (0 if drop_final else 1))
+    if written < expected_frames:
+        raise RuntimeError(
+            f"Incomplete RIFE stream: wrote {written}/{expected_frames} frames."
+        )
+
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
@@ -597,6 +614,7 @@ def run_streaming_pipe(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    _configure_utf8_streams()
     args = parse_args()
     if args.pipe_config:
         return run_streaming_pipe(args)
@@ -662,7 +680,7 @@ def main() -> int:
     gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
     enh_tag = " + OpenProteus" if args.enhance else ""
     print(
-        f"[PROGRESS] 3|RIFE {args.model}{enh_tag}|{gpu_name} · scale={scale:g} · {total_out} frames",
+        f"[PROGRESS] 3|RIFE {args.model}{enh_tag}|{gpu_name} | scale={scale:g} | {total_out} frames",
         flush=True,
     )
 
