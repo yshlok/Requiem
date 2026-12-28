@@ -1284,6 +1284,23 @@ def has_audio_stream(probe: Dict) -> bool:
     return any(s.get("codec_type") == "audio" for s in probe.get("streams", []))
 
 
+INDEXED_AAC_SAMPLE_RATES = {
+    "96000", "88200", "64000", "48000", "44100", "32000",
+    "24000", "22050", "16000", "12000", "11025", "8000", "7350",
+}
+
+
+def pick_remux_audio_stream(probe: Dict) -> Optional[Dict]:
+    """Prefer a clean single-description stereo AAC-LC stream (skipping LFE track 1 on re-patch)."""
+    audios = [s for s in probe.get("streams", []) if s.get("codec_type") == "audio"]
+    if not audios:
+        return None
+    for s in audios[1:]:
+        if s.get("codec_name") == "aac" and s.get("profile") == "LC" and int(s.get("channels") or 0) == 2:
+            return s
+    return audios[0]
+
+
 def transcode_to_intermediate(
     input_path: str,
     temp_mp4: str,
@@ -1293,11 +1310,12 @@ def transcode_to_intermediate(
     threads: Optional[int] = None,
     remux_only: bool = False,
     reencode_hdr: bool = False,
+    force_aac_encode: bool = False,
 ) -> Dict:
     probe = ffprobe_json(input_path)
     vinfo = detect_video_info(probe, input_path=input_path)
     has_audio = has_audio_stream(probe)
-    astream = main_audio_stream(probe)
+    astream = pick_remux_audio_stream(probe) if remux_only else main_audio_stream(probe)
 
     if vinfo["is_hdr"] and not vinfo["is_dovi"] and vinfo["codec"] not in MP4_COPY_CODECS and not remux_only:
         # e.g. Topaz ProRes / DNxHR HDR export: MP4 cannot hold it by copy.
@@ -1330,8 +1348,17 @@ def transcode_to_intermediate(
     mode_desc = ""
     if remux_only:
         cmd += ["-c:v", "copy"]
+        can_copy_audio = (
+            not force_aac_encode
+            and has_audio
+            and astream is not None
+            and astream.get("codec_name") == "aac"
+            and astream.get("profile") == "LC"
+            and int(astream.get("channels") or 0) == 2
+            and str(astream.get("sample_rate") or "") in INDEXED_AAC_SAMPLE_RATES
+        )
         if has_audio:
-            if astream.get("codec_name") == "aac" and astream.get("profile") == "LC":
+            if can_copy_audio:
                 cmd += ["-c:a", "copy"]
             else:
                 cmd += ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", audio_bitrate]
@@ -1425,16 +1452,69 @@ def _probe_counts(path: str) -> Optional[Dict]:
         return None
 
 
+def _load_aac_lfe_switch():
+    """Load sibling aac_lfe_switch module safely even under `python -I`."""
+    import importlib.util
+
+    mod_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aac_lfe_switch.py")
+    spec = importlib.util.spec_from_file_location("aac_lfe_switch", mod_path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"Cannot load {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _inspect_lfe_two_track_boxes(path: str, expected_second_asc: Optional[str] = None) -> Dict:
+    lfe_mod = _load_aac_lfe_switch()
+    with open(path, "rb") as fh:
+        data = fh.read()
+    top = lfe_mod.parse(data, 0, len(data))
+    moov = next((b for b in top if b.kind == b"moov"), None)
+    if moov is None:
+        raise ValueError("Missing moov box in output")
+    audios = [t for t in (moov.children or []) if t.kind == b"trak" and lfe_mod._is_audio(t)]
+    if len(audios) != 2:
+        raise ValueError(f"Expected 2 audio tracks, found {len(audios)}")
+    stbl1 = lfe_mod._stbl(audios[0])
+    stbl2 = lfe_mod._stbl(audios[1])
+    sd1 = lfe_mod.child(stbl1, b"stsd").payload
+    sd2 = lfe_mod.child(stbl2, b"stsd").payload
+    cnt1 = struct.unpack_from(">I", sd1, 4)[0]
+    cnt2 = struct.unpack_from(">I", sd2, 4)[0]
+    if cnt1 != 2 or cnt2 != 1:
+        raise ValueError(f"Unexpected stsd counts ({cnt1}, {cnt2})")
+    sc1 = lfe_mod.child(stbl1, b"stsc").payload
+    sc2 = lfe_mod.child(stbl2, b"stsc").payload
+    runs1 = [
+        struct.unpack_from(">III", sc1, 8 + i * 12)
+        for i in range(struct.unpack_from(">I", sc1, 4)[0])
+    ]
+    runs2 = [
+        struct.unpack_from(">III", sc2, 8 + i * 12)
+        for i in range(struct.unpack_from(">I", sc2, 4)[0])
+    ]
+    if not runs1 or runs1[-1][2] != 2 or runs2 != [(1, 1, 1)]:
+        raise ValueError("Audio track stsc description switch verification failed")
+    if expected_second_asc:
+        first_entry_len = struct.unpack_from(">I", sd1, 8)[0]
+        second_entry = sd1[8 + first_entry_len:]
+        if expected_second_asc.lower() not in second_entry.hex().lower():
+            raise ValueError("Expected LFE PCE AudioSpecificConfig not found in Track 1 stsd")
+    return {"audio_tracks": len(audios), "track1_stsd": cnt1, "track2_stsd": cnt2}
+
+
 def verify_output(src: str, dst: str, pce_info: Optional[Dict]) -> bool:
-    """Same video (codec, size, fps, frame count) and audio frame count; tail patch present."""
+    """Same video (codec, size, fps, frame count) and audio frame count; LFE two-track switch present."""
     a, b = _probe_counts(src), _probe_counts(dst)
     if not a or not b:
         print("  output readable: NO")
         return False
-    def pick(p, kind):
-        return next((s for s in p.get("streams", []) if s.get("codec_type") == kind and s.get("codec_name") not in ("png", "mjpeg")), None)
+    def pick_video(p):
+        return next((s for s in p.get("streams", []) if s.get("codec_type") == "video" and s.get("codec_name") not in ("png", "mjpeg")), None)
     ok = True
-    va, vb = pick(a, "video"), pick(b, "video")
+    va, vb = pick_video(a), pick_video(b)
     if va and vb:
         same = all(va.get(k) == vb.get(k) for k in ("codec_name", "width", "height", "avg_frame_rate", "nb_read_packets"))
         print(f"  video unchanged (codec/size/fps/frames): {'yes' if same else 'NO'}")
@@ -1442,14 +1522,33 @@ def verify_output(src: str, dst: str, pce_info: Optional[Dict]) -> bool:
     else:
         print("  video stream: NO")
         ok = False
-    aa, ab = pick(a, "audio"), pick(b, "audio")
-    if aa or ab:
-        same = bool(aa and ab and aa.get("nb_read_packets") == ab.get("nb_read_packets"))
-        print(f"  audio frames unchanged: {'yes' if same else 'NO'}")
-        ok &= same
+    aa = next((s for s in a.get("streams", []) if s.get("codec_type") == "audio"), None)
+    ab_all = [s for s in b.get("streams", []) if s.get("codec_type") == "audio"]
+    if aa or ab_all:
+        if pce_info is not None and pce_info.get("applied"):
+            same = (
+                bool(aa)
+                and len(ab_all) == 2
+                and all(s.get("nb_read_packets") == aa.get("nb_read_packets") for s in ab_all)
+            )
+            print(f"  audio tracks & packets (2 tracks): {'yes' if same else 'NO'}")
+            ok &= same
+        else:
+            ab = ab_all[0] if ab_all else None
+            same = bool(aa and ab and aa.get("nb_read_packets") == ab.get("nb_read_packets"))
+            print(f"  audio frames unchanged: {'yes' if same else 'NO'}")
+            ok &= same
     if pce_info is not None and aa:
-        print(f"  tail patch applied: {'yes' if pce_info.get('applied') else 'NO'}")
-        ok &= bool(pce_info.get("applied"))
+        applied = bool(pce_info.get("applied"))
+        box_ok = False
+        if applied:
+            try:
+                _inspect_lfe_two_track_boxes(dst, pce_info.get("second_asc"))
+                box_ok = True
+            except Exception as exc:
+                print(f"  LFE box verification error: {exc}")
+        print(f"  LFE tail switch + clean 2nd track: {'yes' if (applied and box_ok) else 'NO'}")
+        ok &= (applied and box_ok)
     return ok
 
 
@@ -1474,8 +1573,8 @@ def main() -> int:
     parser.add_argument("--video-bitrate", default=None, help="Override video bitrate (e.g. 22412k); default matches source")
     parser.add_argument("--audio-bitrate", default="128k", help="AAC audio bitrate (default: 128k)")
     parser.add_argument("--threads", type=int, default=None, help="Encoder thread count (after.mp4 used 4; default: auto)")
-    parser.add_argument("--tail-frames", type=int, default=4, help="Number of final AAC frames to patch with ID_PCE (default: 4)")
-    parser.add_argument("--no-tail-pce", action="store_true", help="Skip the mdat[1] AAC ID_PCE tail patch")
+    parser.add_argument("--tail-frames", "--tail-samples", dest="tail_samples", type=int, default=8, help="Number of final AAC samples to switch to LFE PCE description (default: 8)")
+    parser.add_argument("--no-tail-pce", action="store_true", help="Skip the LFE two-track audio tail switch")
     args = parser.parse_args()
 
     input_path = os.path.abspath(args.input)
@@ -1510,6 +1609,55 @@ def main() -> int:
     return 0
 
 
+def _apply_lfe_switch(src_mp4: str, dst_mp4: str, requested_tail_samples: int) -> Dict:
+    lfe_mod = _load_aac_lfe_switch()
+    with open(src_mp4, "rb") as fh:
+        data = fh.read()
+    top = lfe_mod.parse(data, 0, len(data))
+    moovs = [b for b in top if b.kind == b"moov"]
+    if len(moovs) != 1:
+        raise ValueError("Expected single moov box for LFE switch")
+    audios = [t for t in (moovs[0].children or []) if t.kind == b"trak" and lfe_mod._is_audio(t)]
+    if not audios:
+        if os.path.abspath(src_mp4) != os.path.abspath(dst_mp4):
+            shutil.copy2(src_mp4, dst_mp4)
+        return {"applied": False, "reason": "No AAC (mp4a) audio track found"}
+
+    stbl = lfe_mod._stbl(audios[0])
+    sizes = lfe_mod.child(stbl, b"stsz").payload
+    if len(sizes) < 12:
+        raise ValueError("Truncated audio stsz table")
+    _, sample_count = struct.unpack_from(">II", sizes, 4)
+    if sample_count < 2:
+        if os.path.abspath(src_mp4) != os.path.abspath(dst_mp4):
+            shutil.copy2(src_mp4, dst_mp4)
+        return {"applied": False, "reason": "Audio track has fewer than 2 samples"}
+
+    tail_count = min(max(1, requested_tail_samples), sample_count - 1)
+    lfe_bytes, info = lfe_mod.patch(data, tail_samples=tail_count)
+    final_bytes = lfe_mod.add_clean_second_track(lfe_bytes)
+
+    dst_dir = os.path.dirname(os.path.abspath(dst_mp4)) or "."
+    os.makedirs(dst_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".lfe_mp4_", suffix=".mp4", dir=dst_dir)
+    os.close(fd)
+    try:
+        with open(tmp_path, "wb") as df:
+            df.write(final_bytes)
+        os.replace(tmp_path, dst_mp4)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+    out_info = dict(info)
+    out_info["applied"] = True
+    out_info["audio_tracks"] = 2
+    out_info["second_clean_track"] = True
+    out_info["output_size"] = len(final_bytes)
+    return out_info
+
+
 def _run(args, input_path: str, output_path: str):
     if args.clean_only:
         report = rewrite_mp4(
@@ -1527,6 +1675,7 @@ def _run(args, input_path: str, output_path: str):
         td = tempfile.mkdtemp(prefix="mp4_replicate_")
         try:
             inter = os.path.join(td, "intermediate.mp4")
+            cleaned = os.path.join(td, "cleaned.mp4")
             transcode_to_intermediate(
                 input_path=input_path,
                 temp_mp4=inter,
@@ -1537,17 +1686,51 @@ def _run(args, input_path: str, output_path: str):
                 remux_only=args.remux_only,
                 reencode_hdr=args.reencode_hdr,
             )
+            apply_lfe = not args.no_tail_pce
             report = rewrite_mp4(
                 src_path=inter,
-                dst_path=output_path,
+                dst_path=cleaned if apply_lfe else output_path,
                 artist=args.artist,
-                apply_tail_pce=not args.no_tail_pce,
-                tail_frames=args.tail_frames,
+                apply_tail_pce=False,
                 strip_handler_names=not args.keep_handler_names,
                 strip_sei=True,
                 strip_aac_fil=True,
             )
-            # keep the intermediate for the check, then remove it
+            if apply_lfe:
+                try:
+                    lfe_info = _apply_lfe_switch(cleaned, output_path, args.tail_samples)
+                except ValueError as exc:
+                    if not args.remux_only:
+                        raise
+                    # If copied AAC had non-standard GA flags, wave atom, or pre-patched stsd,
+                    # normalize ONLY audio to stereo AAC-LC while still stream-copying video.
+                    print(f"Note: re-encoding AAC to standard stereo LC after copy check ({exc})")
+                    inter_aac = os.path.join(td, "intermediate_aac.mp4")
+                    cleaned_aac = os.path.join(td, "cleaned_aac.mp4")
+                    transcode_to_intermediate(
+                        input_path=input_path,
+                        temp_mp4=inter_aac,
+                        preset=args.preset,
+                        video_bitrate=args.video_bitrate,
+                        audio_bitrate=args.audio_bitrate,
+                        threads=args.threads,
+                        remux_only=True,
+                        reencode_hdr=args.reencode_hdr,
+                        force_aac_encode=True,
+                    )
+                    report = rewrite_mp4(
+                        src_path=inter_aac,
+                        dst_path=cleaned_aac,
+                        artist=args.artist,
+                        apply_tail_pce=False,
+                        strip_handler_names=not args.keep_handler_names,
+                        strip_sei=True,
+                        strip_aac_fil=True,
+                    )
+                    lfe_info = _apply_lfe_switch(cleaned_aac, output_path, args.tail_samples)
+                report["pce_info"] = lfe_info
+                report["output_size"] = lfe_info.get("output_size", os.path.getsize(output_path))
+            # keep the intermediate for verification, then remove td in caller
             return report, inter
         except BaseException:
             shutil.rmtree(td, ignore_errors=True)
@@ -1573,15 +1756,15 @@ def _print_report(report: Dict, output_path: str) -> None:
     if pce:
         if pce.get("applied"):
             print(
-                f"Applied mdat[1] AAC ID_PCE tail patch:\n"
-                f"  - sample_rate: {pce['sample_rate']} Hz\n"
-                f"  - ID_PCE prefix: {pce['pce_hex']}\n"
-                f"  - patched samples (1-based): {pce['patched_sample_indices_1based']} / {pce['total_audio_samples']}\n"
-                f"  - moved chunks (1-based): {pce['moved_chunks_1based']}\n"
-                f"  - mdat[1] offset: {pce['mdat2_offset']}, payload: {pce['mdat2_payload_bytes']} bytes"
+                f"Applied two-track AAC LFE switch patch:\n"
+                f"  - track 1: {pce.get('transition', 'stereo -> LFE+LFE2')} "
+                f"(switch sample {pce.get('switch_at_audio_sample')}, ~{pce.get('switch_approx_seconds', 0.0):.3f}s, "
+                f"tail {pce.get('requested_tail_samples')} samples)\n"
+                f"  - second ASC: {pce.get('second_asc')}\n"
+                f"  - track 2: clean stereo copy (media_data_unchanged={pce.get('media_data_unchanged')})"
             )
         else:
-            print(f"AAC ID_PCE tail patch skipped: {pce.get('reason')}")
+            print(f"AAC LFE switch skipped: {pce.get('reason')}")
 
 
 if __name__ == "__main__":

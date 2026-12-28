@@ -3,14 +3,15 @@
 Requiem Patcher Worker (ShoreUploader-compatible TikTok Bypass Engine)
 
 Modes:
-  - no_compression: Lossless video remux + encoder SEI/metadata scrub + AAC ID_PCE
-                    side-stereo tail patch (up to 4K 3840x2160, <= 120 fps).
+  - no_compression: Lossless video remux + encoder SEI/metadata scrub + two-track
+                    AAC LFE-tail sample-description switch via engine/aac_lfe_switch.py
+                    (up to 4K 3840x2160, <= 120 fps).
   - hdr:            Inverse tone-mapped SDR (BT.709) -> HDR10 (BT.2020 PQ 10-bit libx265)
-                    using a 65^3 tetrahedral LUT + Shore MP4 tail/SEI patcher
+                    using a 65^3 tetrahedral LUT + Shore MP4 scrub & LFE switch patcher
                     (up to 1080p / 2400x1080, <= 90 fps; presets: natural | vivid).
 
 Modular structure mirrors C:\\Users\\4real\\Downloads\\Shore-Backend-Code so upstream
-Shore updates (especially engine/shore_patch_video.py) drop in cleanly.
+Shore updates (engine/shore_patch_video.py and engine/aac_lfe_switch.py) drop in cleanly.
 """
 
 import argparse
@@ -194,6 +195,8 @@ def read_source_full(ffprobe_bin: str, file_path: str) -> Dict:
         "hasAudio": audio is not None,
         "colorTransfer": str(v.get("color_transfer") or ""),
         "audioCodec": audio.get("codec_name") if audio else None,
+        "audioProfile": audio.get("profile") if audio else None,
+        "audioChannels": int(audio["channels"]) if audio and str(audio.get("channels", "")).isdigit() else None,
         "audioRate": int(audio["sample_rate"]) if audio and str(audio.get("sample_rate", "")).isdigit() else None,
     }
 
@@ -403,7 +406,7 @@ def run_no_compression(input_path: Path, output_path: Path, ffprobe_bin: str, en
         if limit_err:
             raise RuntimeError(limit_err)
 
-        emit_progress(35, "Patching MP4 atoms & AAC tail", f"{before['width']}x{before['height']} @ {fmt_fps(before['fps'])} fps (lossless remux)")
+        emit_progress(35, "Patching MP4 & AAC LFE tracks", f"{before['width']}x{before['height']} @ {fmt_fps(before['fps'])} fps (lossless remux)")
         patched = run_shore_patch_video(src_copy, td, env)
 
         emit_progress(82, "Verifying stream integrity", "Checking bit-exact metadata & color tags...")
@@ -441,9 +444,14 @@ def run_hdr(input_path: Path, output_path: Path, strength: str, ffmpeg_bin: str,
             fh.write(build_hdr_cube(strength))
 
         copy_audio = False
-        if src["hasAudio"] and src["audioCodec"] == "aac":
-            tail = audio_tail_sizes(ffprobe_bin, str(input_path))
-            copy_audio = len(tail) == 4 and min(tail) >= MIN_PATCHABLE_FRAME
+        if (
+            src["hasAudio"]
+            and src["audioCodec"] == "aac"
+            and src["audioProfile"] in (None, "LC")
+            and src["audioChannels"] == 2
+            and layout_change_at(ffprobe_bin, str(input_path)) is None
+        ):
+            copy_audio = True
 
         rate = src["audioRate"] if (src["audioRate"] and src["audioRate"] >= 8000) else 48000
         inputs: List[str] = ["-i", str(input_path)]
@@ -533,7 +541,7 @@ def run_hdr(input_path: Path, output_path: Path, strength: str, ffmpeg_bin: str,
         if proc.wait() != 0 or not os.path.isfile(encoded_mp4):
             raise RuntimeError(f"HDR encoding failed: {err_text.strip()[-400:]}")
 
-        emit_progress(86, "Patching HDR10 container", "Scrubbing encoder SEI & applying AAC tail patch...")
+        emit_progress(86, "Patching HDR10 container", "Scrubbing encoder SEI & applying LFE two-track switch...")
         patched = run_shore_patch_video(encoded_mp4, td, env)
 
         emit_progress(94, "Verifying HDR10 metadata", "Confirming Mastering Display & MaxCLL boxes...")
