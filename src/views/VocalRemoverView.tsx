@@ -32,6 +32,7 @@ interface VocalRemoverViewProps {
   onClearIncomingFile: () => void;
   loadedStems: { vocalsPath?: string; instrumentalPath?: string; outputDir?: string };
   onLoadStems: (stems: { vocalsPath?: string; instrumentalPath?: string; outputDir?: string }) => void;
+  onClearStems?: () => void;
   activeJob: QueueJob | undefined;
   latestCompleted: QueueJob | undefined;
   onStartSeparation: (req: SeparationRequest, fileName: string) => void;
@@ -75,6 +76,7 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
   onClearIncomingFile,
   loadedStems,
   onLoadStems,
+  onClearStems,
   activeJob,
   latestCompleted,
   onStartSeparation,
@@ -206,15 +208,24 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
           <div className="rq-card-title" style={{ marginBottom: 0 }}>
             <span>Source Track</span>
             {probe && (
-              <button
-                type="button"
-                aria-expanded={prefs.showLog}
-                className="rq-btn-ghost"
-                style={{ height: '26px', padding: '0 10px', fontSize: '11.5px' }}
-                onClick={() => void handlePickFile()}
-              >
-                Replace
-              </button>
+              <div style={{ display: 'flex', gap: '6px' }}>
+                <button
+                  type="button"
+                  className="rq-btn-ghost"
+                  style={{ height: '26px', padding: '0 10px', fontSize: '11.5px' }}
+                  onClick={() => void handlePickFile()}
+                >
+                  Replace
+                </button>
+                <button
+                  type="button"
+                  className="rq-btn-ghost"
+                  style={{ height: '26px', padding: '0 10px', fontSize: '11.5px' }}
+                  onClick={() => setProbe(null)}
+                >
+                  Remove
+                </button>
+              </div>
             )}
           </div>
 
@@ -519,6 +530,7 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
           vocalsPath={loadedStems.vocalsPath}
           instrumentalPath={loadedStems.instrumentalPath}
           outputDir={loadedStems.outputDir || settings.separationDir}
+          onClear={onClearStems}
         />
       </div>
     </div>

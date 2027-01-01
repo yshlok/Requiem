@@ -5,6 +5,7 @@ import type {
   AnalyzerCacheState,
   AnalyzerRequest,
   AppSettings,
+  AudioWaveformData,
   AutoCutRequest,
   BgRemoverRequest,
   CaptionsRequest,
@@ -87,9 +88,11 @@ export const requiemApi = {
     probeFile: (filePath: string) => invoke<MediaProbeResult>('probe_file_cmd', { filePath }),
     prepareVideoPreview: (filePath: string) =>
       invoke<string>('prepare_video_preview_cmd', { filePath }),
+    getAudioWaveform: (filePath: string, bars = 160) =>
+      invoke<AudioWaveformData>('get_audio_waveform_cmd', { filePath, bars }),
     readBytes: async (filePath: string) => {
-      const arr = await invoke<number[]>('read_media_bytes_cmd', { filePath });
-      return new Uint8Array(arr);
+      const buf = await invoke<ArrayBuffer>('read_media_bytes_cmd', { filePath });
+      return new Uint8Array(buf);
     },
     getClipboardText: () => invoke<string>('get_clipboard_text_cmd'),
   },

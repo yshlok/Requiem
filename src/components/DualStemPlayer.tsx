@@ -1,16 +1,21 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { FolderOpen, Pause, Play, RotateCcw } from 'lucide-react';
+import { convertFileSrc } from '@tauri-apps/api/core';
+import { FolderOpen, Pause, Play, RotateCcw, X } from 'lucide-react';
 import { requiemApi } from '../api/tauri';
 
 interface DualStemPlayerProps {
   vocalsPath?: string;
   instrumentalPath?: string;
   outputDir?: string;
+  onClear?: () => void;
 }
 
-interface DecodedStem {
-  buffer: AudioBuffer;
-  peaks: Float32Array;
+interface StemMediaHandle {
+  audio: HTMLAudioElement;
+  source: MediaElementAudioSourceNode | null;
+  gain: GainNode | null;
+  peaks: number[];
+  durationSec: number;
 }
 
 function formatTime(sec: number): string {
@@ -21,33 +26,7 @@ function formatTime(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
 }
 
-function computePeaks(buffer: AudioBuffer, bars = 160): Float32Array {
-  const ch0 = buffer.getChannelData(0);
-  const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : ch0;
-  const peaks = new Float32Array(bars);
-  const blockSize = Math.max(1, Math.floor(ch0.length / bars));
-
-  let globalMax = 0.001;
-  for (let i = 0; i < bars; i++) {
-    const start = i * blockSize;
-    const end = Math.min(ch0.length, start + blockSize);
-    let maxVal = 0;
-    const step = Math.max(1, Math.floor((end - start) / 64));
-    for (let j = start; j < end; j += step) {
-      const v = Math.max(Math.abs(ch0[j] || 0), Math.abs(ch1[j] || 0));
-      if (v > maxVal) maxVal = v;
-    }
-    peaks[i] = maxVal;
-    if (maxVal > globalMax) globalMax = maxVal;
-  }
-
-  for (let i = 0; i < bars; i++) {
-    peaks[i] = Math.min(1, peaks[i] / globalMax);
-  }
-  return peaks;
-}
-
-function drawStaticWaveform(canvas: HTMLCanvasElement | null, peaks: Float32Array | null, color: string) {
+function drawStaticWaveform(canvas: HTMLCanvasElement | null, peaks: number[] | null, color: string) {
   if (!canvas) return;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const width = canvas.clientWidth || 640;
@@ -60,7 +39,6 @@ function drawStaticWaveform(canvas: HTMLCanvasElement | null, peaks: Float32Arra
   ctx.scale(dpr, dpr);
   ctx.clearRect(0, 0, width, height);
 
-  // Subtle center baseline
   ctx.fillStyle = '#242424';
   ctx.fillRect(0, Math.floor(height / 2), width, 1);
 
@@ -81,12 +59,29 @@ function drawStaticWaveform(canvas: HTMLCanvasElement | null, peaks: Float32Arra
   }
 }
 
+function disposeStemHandle(handle: StemMediaHandle | null): void {
+  if (!handle) return;
+  try {
+    handle.audio.pause();
+    handle.audio.removeAttribute('src');
+    handle.audio.load();
+  } catch {}
+  try {
+    handle.source?.disconnect();
+  } catch {}
+  try {
+    handle.gain?.disconnect();
+  } catch {}
+}
+
 export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
   vocalsPath,
   instrumentalPath,
   outputDir,
+  onClear,
 }) => {
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [duration, setDuration] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -104,111 +99,156 @@ export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
   const instPlayheadRef = useRef<HTMLDivElement>(null);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
-  const vocalGainNodeRef = useRef<GainNode | null>(null);
-  const instGainNodeRef = useRef<GainNode | null>(null);
-  const vocalSrcRef = useRef<AudioBufferSourceNode | null>(null);
-  const instSrcRef = useRef<AudioBufferSourceNode | null>(null);
-
-  const vocalStemRef = useRef<DecodedStem | null>(null);
-  const instStemRef = useRef<DecodedStem | null>(null);
+  const vocalStemRef = useRef<StemMediaHandle | null>(null);
+  const instStemRef = useRef<StemMediaHandle | null>(null);
 
   const offsetRef = useRef(0);
-  const startCtxTimeRef = useRef(0);
   const rafRef = useRef<number | null>(null);
 
   const applyGains = useCallback(() => {
     const ctx = audioCtxRef.current;
-    if (!ctx) return;
     const vActive = solo === 'inst' ? false : solo === 'vocal' ? true : !vocalMute;
     const iActive = solo === 'vocal' ? false : solo === 'inst' ? true : !instMute;
 
-    if (vocalGainNodeRef.current) {
-      vocalGainNodeRef.current.gain.setTargetAtTime(vActive ? vocalGain : 0, ctx.currentTime, 0.015);
-    }
-    if (instGainNodeRef.current) {
-      instGainNodeRef.current.gain.setTargetAtTime(iActive ? instGain : 0, ctx.currentTime, 0.015);
-    }
+    const applyOne = (handle: StemMediaHandle | null, targetGain: number) => {
+      if (!handle) return;
+      if (handle.gain && ctx) {
+        handle.gain.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.015);
+      } else {
+        handle.audio.muted = targetGain <= 0;
+        handle.audio.volume = Math.max(0, Math.min(1, targetGain));
+      }
+    };
+
+    applyOne(vocalStemRef.current, vActive ? vocalGain : 0);
+    applyOne(instStemRef.current, iActive ? instGain : 0);
   }, [vocalGain, instGain, vocalMute, instMute, solo]);
 
   useEffect(() => {
     applyGains();
   }, [applyGains]);
 
-  const stopSources = useCallback(() => {
+  const pausePlayback = useCallback(() => {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
     try {
-      vocalSrcRef.current?.stop();
+      vocalStemRef.current?.audio.pause();
     } catch {}
     try {
-      instSrcRef.current?.stop();
+      instStemRef.current?.audio.pause();
     } catch {}
-    vocalSrcRef.current = null;
-    instSrcRef.current = null;
   }, []);
 
-  const updatePlayheadVisual = useCallback(
-    (timeSec: number, totalDur: number) => {
-      const ratio = totalDur > 0 ? Math.min(1, Math.max(0, timeSec / totalDur)) : 0;
-      const updateEl = (el: HTMLDivElement | null) => {
-        if (!el || !el.parentElement) return;
-        const w = el.parentElement.clientWidth;
-        el.style.transform = `translate3d(${ratio * w}px, 0, 0)`;
-      };
-      updateEl(vocalPlayheadRef.current);
-      updateEl(instPlayheadRef.current);
-    },
-    []
-  );
+  const updatePlayheadVisual = useCallback((timeSec: number, totalDur: number) => {
+    const ratio = totalDur > 0 ? Math.min(1, Math.max(0, timeSec / totalDur)) : 0;
+    const updateEl = (el: HTMLDivElement | null) => {
+      if (!el || !el.parentElement) return;
+      const w = el.parentElement.clientWidth;
+      el.style.transform = `translate3d(${ratio * w}px, 0, 0)`;
+    };
+    updateEl(vocalPlayheadRef.current);
+    updateEl(instPlayheadRef.current);
+  }, []);
 
-  // Decode stems when paths change
+  const ensureWebAudio = useCallback((handle: StemMediaHandle) => {
+    if (handle.source && handle.gain) return;
+    try {
+      if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+        audioCtxRef.current = new AudioContext();
+      }
+      const ctx = audioCtxRef.current;
+      const srcNode = ctx.createMediaElementSource(handle.audio);
+      const gainNode = ctx.createGain();
+      srcNode.connect(gainNode);
+      gainNode.connect(ctx.destination);
+      handle.audio.volume = 1;
+      handle.audio.muted = false;
+      handle.source = srcNode;
+      handle.gain = gainNode;
+    } catch {
+      handle.source = null;
+      handle.gain = null;
+    }
+  }, []);
+
+  // Load waveform peaks via lightweight Rust scan + prepare streaming <audio> handles
   useEffect(() => {
     let cancelled = false;
-    stopSources();
-    setIsPlaying(false);
-    setCurrentTime(0);
-    offsetRef.current = 0;
+    pausePlayback();
+    disposeStemHandle(vocalStemRef.current);
+    disposeStemHandle(instStemRef.current);
     vocalStemRef.current = null;
     instStemRef.current = null;
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setLoadError(null);
+    offsetRef.current = 0;
 
     if (!vocalsPath && !instrumentalPath) {
       setDuration(0);
       drawStaticWaveform(vocalCanvasRef.current, null, '#FFFFFF');
       drawStaticWaveform(instCanvasRef.current, null, '#7A7A7A');
+      updatePlayheadVisual(0, 0);
       return;
     }
+
+    const loadStem = async (p?: string): Promise<StemMediaHandle | null> => {
+      if (!p) return null;
+      const wf = await requiemApi.media.getAudioWaveform(p, 160);
+      if (cancelled) return null;
+      const audio = new Audio();
+      audio.crossOrigin = 'anonymous';
+      audio.preload = 'metadata';
+      audio.src = convertFileSrc(p);
+      return {
+        audio,
+        source: null,
+        gain: null,
+        peaks: wf.peaks,
+        durationSec: wf.durationSec,
+      };
+    };
 
     const load = async () => {
       setLoading(true);
       try {
-        if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
-          audioCtxRef.current = new AudioContext();
+        const [vRes, iRes] = await Promise.allSettled([
+          loadStem(vocalsPath),
+          loadStem(instrumentalPath),
+        ]);
+
+        const vStem = vRes.status === 'fulfilled' ? vRes.value : null;
+        const iStem = iRes.status === 'fulfilled' ? iRes.value : null;
+
+        if (cancelled) {
+          disposeStemHandle(vStem);
+          disposeStemHandle(iStem);
+          return;
         }
-        const ctx = audioCtxRef.current;
 
-        const decode = async (p?: string): Promise<DecodedStem | null> => {
-          if (!p) return null;
-          const bytes = await requiemApi.media.readBytes(p);
-          const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-          const buffer = await ctx.decodeAudioData(ab);
-          return { buffer, peaks: computePeaks(buffer, 160) };
-        };
-
-        const [vStem, iStem] = await Promise.all([decode(vocalsPath), decode(instrumentalPath)]);
-        if (cancelled) return;
+        if (!vStem && !iStem) {
+          setDuration(0);
+          setLoadError('Audio stem file is missing or unreadable on disk.');
+          drawStaticWaveform(vocalCanvasRef.current, null, '#FFFFFF');
+          drawStaticWaveform(instCanvasRef.current, null, '#7A7A7A');
+          updatePlayheadVisual(0, 0);
+          return;
+        }
 
         vocalStemRef.current = vStem;
         instStemRef.current = iStem;
 
-        const dur = Math.max(vStem?.buffer.duration ?? 0, iStem?.buffer.duration ?? 0);
+        const dur = Math.max(vStem?.durationSec ?? 0, iStem?.durationSec ?? 0);
         setDuration(dur);
         drawStaticWaveform(vocalCanvasRef.current, vStem?.peaks ?? null, '#FFFFFF');
         drawStaticWaveform(instCanvasRef.current, iStem?.peaks ?? null, '#7A7A7A');
         updatePlayheadVisual(0, dur);
       } catch {
-        // Ignore decode errors for non-audio paths
+        if (!cancelled) {
+          setLoadError('Could not load stem waveforms.');
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -218,11 +258,14 @@ export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
 
     return () => {
       cancelled = true;
-      stopSources();
+      pausePlayback();
+      disposeStemHandle(vocalStemRef.current);
+      disposeStemHandle(instStemRef.current);
+      vocalStemRef.current = null;
+      instStemRef.current = null;
     };
-  }, [vocalsPath, instrumentalPath, stopSources, updatePlayheadVisual]);
+  }, [vocalsPath, instrumentalPath, pausePlayback, updatePlayheadVisual]);
 
-  // Redraw static waveforms cleanly on resize (zero idle polling)
   useEffect(() => {
     const redraw = () => {
       drawStaticWaveform(vocalCanvasRef.current, vocalStemRef.current?.peaks ?? null, '#FFFFFF');
@@ -236,82 +279,113 @@ export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
 
   useEffect(() => {
     return () => {
-      stopSources();
+      pausePlayback();
+      disposeStemHandle(vocalStemRef.current);
+      disposeStemHandle(instStemRef.current);
       if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
         void audioCtxRef.current.close();
       }
     };
-  }, [stopSources]);
+  }, [pausePlayback]);
 
   const startPlaybackAt = useCallback(
     async (startSec: number) => {
-      const ctx = audioCtxRef.current;
-      if (!ctx || (!vocalStemRef.current && !instStemRef.current)) return;
+      const vStem = vocalStemRef.current;
+      const iStem = instStemRef.current;
+      if (!vStem && !iStem) return;
 
-      if (ctx.state === 'suspended') await ctx.resume();
-      stopSources();
+      pausePlayback();
+      if (vStem) ensureWebAudio(vStem);
+      if (iStem) ensureWebAudio(iStem);
+      if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+        try {
+          await audioCtxRef.current.resume();
+        } catch {}
+      }
+      applyGains();
 
       const clamped = Math.max(0, Math.min(startSec, duration));
       offsetRef.current = clamped;
-      startCtxTimeRef.current = ctx.currentTime;
 
-      const vGain = ctx.createGain();
-      const iGain = ctx.createGain();
-      vGain.connect(ctx.destination);
-      iGain.connect(ctx.destination);
-      vocalGainNodeRef.current = vGain;
-      instGainNodeRef.current = iGain;
-      applyGains();
+      const seekAudio = (handle: StemMediaHandle | null, sec: number) => {
+        if (!handle) return;
+        const el = handle.audio;
+        const maxT = Number.isFinite(el.duration) && el.duration > 0 ? Math.min(sec, el.duration) : sec;
+        if (el.readyState >= 1) {
+          try {
+            el.currentTime = maxT;
+          } catch {}
+        } else {
+          const onMeta = () => {
+            try {
+              const target = Number.isFinite(el.duration) && el.duration > 0 ? Math.min(sec, el.duration) : sec;
+              el.currentTime = target;
+            } catch {}
+          };
+          el.addEventListener('loadedmetadata', onMeta, { once: true });
+        }
+      };
 
-      if (vocalStemRef.current) {
-        const s = ctx.createBufferSource();
-        s.buffer = vocalStemRef.current.buffer;
-        s.connect(vGain);
-        s.start(0, clamped);
-        vocalSrcRef.current = s;
+      seekAudio(vStem, clamped);
+      seekAudio(iStem, clamped);
+
+      try {
+        await Promise.all([vStem?.audio.play(), iStem?.audio.play()]);
+      } catch {
+        setLoadError('Audio stem could not be played in WebView.');
+        setIsPlaying(false);
+        return;
       }
 
-      if (instStemRef.current) {
-        const s = ctx.createBufferSource();
-        s.buffer = instStemRef.current.buffer;
-        s.connect(iGain);
-        s.start(0, clamped);
-        instSrcRef.current = s;
-      }
-
+      setLoadError(null);
       setIsPlaying(true);
 
       const tick = () => {
-        if (!audioCtxRef.current) return;
-        const elapsed = clamped + (audioCtxRef.current.currentTime - startCtxTimeRef.current);
-        if (elapsed >= duration) {
-          stopSources();
+        const primary = vStem?.audio || iStem?.audio;
+        if (!primary) return;
+
+        const vDone = !vStem || vStem.audio.ended;
+        const iDone = !iStem || iStem.audio.ended;
+        const t = Number.isFinite(primary.currentTime) ? primary.currentTime : offsetRef.current;
+
+        if ((vDone && iDone) || (duration > 0 && t >= duration - 0.02 && vDone && iDone)) {
+          pausePlayback();
+          seekAudio(vStem, 0);
+          seekAudio(iStem, 0);
           offsetRef.current = 0;
           setCurrentTime(0);
           setIsPlaying(false);
           updatePlayheadVisual(0, duration);
           return;
         }
-        offsetRef.current = elapsed;
-        setCurrentTime(elapsed);
-        updatePlayheadVisual(elapsed, duration);
+
+        if (vStem && iStem && !vStem.audio.paused && !iStem.audio.paused && !iStem.audio.ended) {
+          if (Math.abs(iStem.audio.currentTime - t) > 0.05) {
+            try {
+              iStem.audio.currentTime = t;
+            } catch {}
+          }
+        }
+
+        offsetRef.current = t;
+        setCurrentTime(t);
+        updatePlayheadVisual(t, duration);
         rafRef.current = requestAnimationFrame(tick);
       };
-
       rafRef.current = requestAnimationFrame(tick);
     },
-    [applyGains, duration, stopSources, updatePlayheadVisual]
+    [applyGains, duration, ensureWebAudio, pausePlayback, updatePlayheadVisual]
   );
 
   const togglePlay = useCallback(() => {
     if (!vocalStemRef.current && !instStemRef.current) return;
     if (isPlaying) {
-      stopSources();
+      pausePlayback();
       setIsPlaying(false);
     } else {
       void startPlaybackAt(offsetRef.current);
     }
-  }, [isPlaying, startPlaybackAt, stopSources]);
+  }, [isPlaying, startPlaybackAt, pausePlayback]);
 
   // Studio keyboard shortcuts: Space = Play/Pause, 1 = Solo Vocals, 2 = Solo Inst, 3 = Full Mix
   useEffect(() => {
@@ -343,6 +417,12 @@ export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
     } else {
       offsetRef.current = 0;
       setCurrentTime(0);
+      if (vocalStemRef.current && vocalStemRef.current.audio.readyState >= 1) {
+        vocalStemRef.current.audio.currentTime = 0;
+      }
+      if (instStemRef.current && instStemRef.current.audio.readyState >= 1) {
+        instStemRef.current.audio.currentTime = 0;
+      }
       updatePlayheadVisual(0, duration);
     }
   };
@@ -357,6 +437,13 @@ export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
     updatePlayheadVisual(nextSec, duration);
     if (isPlaying) {
       void startPlaybackAt(nextSec);
+    } else {
+      if (vocalStemRef.current && vocalStemRef.current.audio.readyState >= 1) {
+        vocalStemRef.current.audio.currentTime = nextSec;
+      }
+      if (instStemRef.current && instStemRef.current.audio.readyState >= 1) {
+        instStemRef.current.audio.currentTime = nextSec;
+      }
     }
   };
 
@@ -372,6 +459,7 @@ export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
   };
 
   const hasAnyStem = Boolean(vocalsPath || instrumentalPath);
+  const canPlay = Boolean((vocalStemRef.current || instStemRef.current) && !loading && !loadError);
 
   return (
     <section className="rq-card" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
@@ -381,7 +469,7 @@ export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
             type="button"
             className="rq-btn-cta"
             style={{ width: '38px', height: '38px', padding: 0, borderRadius: '9999px' }}
-            disabled={!hasAnyStem || loading}
+            disabled={!canPlay}
             onClick={togglePlay}
             aria-label={isPlaying ? 'Pause' : 'Play'}
           >
@@ -392,7 +480,7 @@ export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
             type="button"
             className="rq-btn-ghost"
             style={{ width: '34px', height: '34px', padding: 0 }}
-            disabled={!hasAnyStem || loading}
+            disabled={!canPlay}
             onClick={rewind}
             aria-label="Rewind to start"
           >
@@ -404,7 +492,11 @@ export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
               Synced Stem Inspector
             </div>
             <div className="mono" style={{ fontSize: '12px', color: 'var(--ink-secondary)' }}>
-              {loading ? 'Decoding waveforms...' : `${formatTime(currentTime)} / ${formatTime(duration)}`}
+              {loading
+                ? 'Analyzing waveforms...'
+                : loadError
+                  ? loadError
+                  : `${formatTime(currentTime)} / ${formatTime(duration)}`}
             </div>
           </div>
         </div>
@@ -421,6 +513,18 @@ export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
               <span className="rq-kbd">3</span>
               <span>Mix</span>
             </div>
+          )}
+          {hasAnyStem && onClear && (
+            <button
+              type="button"
+              className="rq-btn-ghost"
+              style={{ height: '32px', padding: '0 10px' }}
+              onClick={onClear}
+              title="Unload loaded stems"
+            >
+              <X size={13} />
+              <span>Clear</span>
+            </button>
           )}
           {outputDir && (
             <button

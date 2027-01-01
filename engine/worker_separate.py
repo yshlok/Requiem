@@ -95,6 +95,11 @@ def install_tqdm_progress_hook(phase_state: dict) -> None:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     parser = argparse.ArgumentParser(description="Requiem Ephemeral Vocal Separation Worker")
     parser.add_argument("--input", required=True)
     parser.add_argument("--output-dir", required=True)
@@ -222,15 +227,19 @@ def main() -> int:
             dest = out_dir / f"{base_name} [{suffix}].{stem_ext}"
             if stem_ext == "wav":
                 if args.normalize:
-                    run_ffmpeg(["ffmpeg", "-y", "-i", str(src), "-af", "loudnorm=I=-14:TP=-1:LRA=11", "-c:a", "pcm_s24le", str(dest)])
+                    run_ffmpeg([
+                        "ffmpeg", "-y", "-i", str(src),
+                        "-af", "loudnorm=I=-14:TP=-1:LRA=11",
+                        "-ar", "48000", "-c:a", "pcm_s24le", str(dest),
+                    ])
                 else:
                     shutil.copyfile(src, dest)
             elif stem_ext == "flac":
                 af = ["-af", "loudnorm=I=-14:TP=-1:LRA=11"] if args.normalize else []
-                run_ffmpeg(["ffmpeg", "-y", "-i", str(src), *af, "-c:a", "flac", str(dest)])
+                run_ffmpeg(["ffmpeg", "-y", "-i", str(src), *af, "-ar", "48000", "-c:a", "flac", str(dest)])
             else:
                 af = ["-af", "loudnorm=I=-14:TP=-1:LRA=11"] if args.normalize else []
-                run_ffmpeg(["ffmpeg", "-y", "-i", str(src), *af, "-c:a", "libmp3lame", "-b:a", "320k", str(dest)])
+                run_ffmpeg(["ffmpeg", "-y", "-i", str(src), *af, "-ar", "48000", "-c:a", "libmp3lame", "-b:a", "320k", str(dest)])
             return str(dest)
 
         vocals_out = export_stem(vocals_src, "Vocals") if args.mode in ("both", "vocals") else None

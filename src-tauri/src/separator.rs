@@ -121,6 +121,7 @@ where
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.args(&args);
     cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.env("PYTHONUTF8", "1");
     cmd.env("PYTHONUNBUFFERED", "1");
     cmd.env("PATH", new_path);
     cmd.stdin(Stdio::null());

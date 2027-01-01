@@ -113,6 +113,7 @@ export const App: React.FC = () => {
     instrumentalPath?: string;
     outputDir?: string;
   }>({});
+  const [dismissedSepJobId, setDismissedSepJobId] = useState<string | null>(null);
 
   const jobsRef = useRef<QueueJob[]>([]);
   jobsRef.current = jobs;
@@ -466,6 +467,8 @@ export const App: React.FC = () => {
     [jobs]
   );
   const sepJobs = useMemo(() => pickJobs('separation'), [jobs]);
+  const latestSepForPlayer =
+    sepJobs.latest && sepJobs.latest.id === dismissedSepJobId ? undefined : sepJobs.latest;
 
   if (!settings) {
     return <div className="rq-app-shell" />;
@@ -559,9 +562,16 @@ export const App: React.FC = () => {
                 incomingFilePath={incomingVocalFile}
                 onClearIncomingFile={() => setIncomingVocalFile(null)}
                 loadedStems={loadedStems}
-                onLoadStems={setLoadedStems}
+                onLoadStems={(stems) => {
+                  setDismissedSepJobId(null);
+                  setLoadedStems(stems);
+                }}
+                onClearStems={() => {
+                  if (sepJobs.latest?.id) setDismissedSepJobId(sepJobs.latest.id);
+                  setLoadedStems({});
+                }}
                 activeJob={sepJobs.active}
-                latestCompleted={sepJobs.latest}
+                latestCompleted={latestSepForPlayer}
                 onStartSeparation={handleStartSeparation}
                 onCancelSeparation={(id) => void requiemApi.jobs.cancelSeparation(id)}
                 onNotify={(msg) => pushToast(msg)}

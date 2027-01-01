@@ -11,10 +11,10 @@ mod studio_tools;
 mod svfi;
 
 use models::{
-    AnalyzerRequest, AppSettings, AutoCutRequest, BgRemoverRequest, CaptionsRequest, ClipRequest,
-    ConvertRequest, DownloadRequest, EncoderRequest, EngineStatus, JobEvent, MediaInspectResult,
-    MediaProbeResult, PatcherRequest, QueueJob, SeparationRequest, SvfiRequest, VoiceProfile,
-    VoiceStudioRequest,
+    AnalyzerRequest, AppSettings, AudioWaveformData, AutoCutRequest, BgRemoverRequest,
+    CaptionsRequest, ClipRequest, ConvertRequest, DownloadRequest, EncoderRequest, EngineStatus,
+    JobEvent, MediaInspectResult, MediaProbeResult, PatcherRequest, QueueJob, SeparationRequest,
+    SvfiRequest, VoiceProfile, VoiceStudioRequest,
 };
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
@@ -168,7 +168,16 @@ async fn prepare_video_preview_cmd(file_path: String) -> Result<String, String> 
 }
 
 #[tauri::command]
-async fn read_media_bytes_cmd(file_path: String) -> Result<Vec<u8>, String> {
+async fn get_audio_waveform_cmd(
+    file_path: String,
+    bars: Option<usize>,
+) -> Result<AudioWaveformData, String> {
+    let norm = normalize_win_path(&file_path);
+    binaries::read_audio_waveform(norm, bars.unwrap_or(160)).await
+}
+
+#[tauri::command]
+async fn read_media_bytes_cmd(file_path: String) -> Result<tauri::ipc::Response, String> {
     let norm = normalize_win_path(&file_path);
     let p = Path::new(&norm);
     let meta = tokio::fs::metadata(p).await.map_err(|e| e.to_string())?;
@@ -178,7 +187,8 @@ async fn read_media_bytes_cmd(file_path: String) -> Result<Vec<u8>, String> {
     if meta.len() > 256 * 1024 * 1024 {
         return Err("File exceeds 256 MB waveform buffer limit.".into());
     }
-    tokio::fs::read(p).await.map_err(|e| e.to_string())
+    let bytes = tokio::fs::read(p).await.map_err(|e| e.to_string())?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -635,6 +645,7 @@ pub fn run() {
             inspect_url_cmd,
             probe_file_cmd,
             prepare_video_preview_cmd,
+            get_audio_waveform_cmd,
             read_media_bytes_cmd,
             read_text_file_cmd,
             get_clipboard_text_cmd,

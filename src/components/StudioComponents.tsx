@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { convertFileSrc } from '@tauri-apps/api/core';
 import { ChevronDown, ChevronUp, FolderOpen, Pause, Play, Square, Volume2 } from 'lucide-react';
 import { requiemApi } from '../api/tauri';
 import type { QueueJob } from '../types/requiem';
@@ -193,8 +194,6 @@ export const AudioPreviewCard: React.FC<AudioPreviewCardProps> = ({ filePath, ti
   const [duration, setDuration] = useState(0);
 
   useEffect(() => {
-    let cancelled = false;
-    let createdUrl: string | null = null;
     setPlaying(false);
     setCurrentTime(0);
     setDuration(0);
@@ -204,24 +203,7 @@ export const AudioPreviewCard: React.FC<AudioPreviewCardProps> = ({ filePath, ti
       return;
     }
 
-    const lower = filePath.toLowerCase();
-    const mime = lower.endsWith('.mp3') ? 'audio/mpeg' : 'audio/wav';
-    void requiemApi.media
-      .readBytes(filePath)
-      .then((bytes) => {
-        if (cancelled) return;
-        const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
-        createdUrl = url;
-        setBlobUrl(url);
-      })
-      .catch(() => {
-        if (!cancelled) setBlobUrl(null);
-      });
-
-    return () => {
-      cancelled = true;
-      if (createdUrl) URL.revokeObjectURL(createdUrl);
-    };
+    setBlobUrl(convertFileSrc(filePath));
   }, [filePath]);
 
   if (!filePath || !blobUrl) return null;

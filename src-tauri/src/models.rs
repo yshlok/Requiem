@@ -662,6 +662,13 @@ pub struct MediaProbeResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AudioWaveformData {
+    pub duration_sec: f64,
+    pub peaks: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QueueJob {
     pub id: String,
     pub kind: String,

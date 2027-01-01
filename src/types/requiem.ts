@@ -513,6 +513,11 @@ export interface JobEvent {
   logLine?: string;
 }
 
+export interface AudioWaveformData {
+  durationSec: number;
+  peaks: number[];
+}
+
 export interface EngineStatus {
   ytDlp: { ready: boolean; version: string; path: string };
   ffmpeg: { ready: boolean; version: string; path: string };

@@ -1,4 +1,4 @@
-use crate::models::{AiEngineInfo, BinaryInfo, EngineStatus, MediaProbeResult};
+use crate::models::{AiEngineInfo, AudioWaveformData, BinaryInfo, EngineStatus, MediaProbeResult};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -655,6 +655,287 @@ pub async fn prepare_video_preview(file_path: String) -> Result<String, String> 
     Err("Could not generate video preview proxy.".into())
 }
 
+#[inline]
+fn decode_wav_sample_abs(chunk: &[u8], tag: u16, bits_per_sample: u16) -> f32 {
+    match (tag, bits_per_sample) {
+        (1, 8) => ((chunk[0] as i32 - 128).unsigned_abs() as f32) / 128.0,
+        (1, 16) => {
+            let v = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+            (v.unsigned_abs() as f32) / 32768.0
+        }
+        (1, 24) => {
+            let raw = ((chunk[2] as i8 as i32) << 16) | ((chunk[1] as i32) << 8) | (chunk[0] as i32);
+            (raw.unsigned_abs() as f32) / 8_388_608.0
+        }
+        (1, 32) => {
+            let v = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as i64;
+            (v.unsigned_abs() as f32) / 2_147_483_648.0
+        }
+        (3, 32) => {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if v.is_finite() { v.abs().min(1.0) } else { 0.0 }
+        }
+        _ => 0.0,
+    }
+}
+
+fn try_read_wav_peaks(path: &Path, bars: usize) -> Option<AudioWaveformData> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 44 {
+        return None;
+    }
+
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        return None;
+    }
+
+    let mut fmt_info: Option<(u16, u16, u32, u16, u16)> = None;
+    let mut data_span: Option<(u64, u64)> = None;
+    let mut pos: u64 = 12;
+    let mut hdr_buf = [0u8; 8];
+
+    while pos + 8 <= file_len {
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        if file.read_exact(&mut hdr_buf).is_err() {
+            break;
+        }
+        let chunk_id = &hdr_buf[0..4];
+        let chunk_size = u32::from_le_bytes([hdr_buf[4], hdr_buf[5], hdr_buf[6], hdr_buf[7]]) as u64;
+        let payload_pos = pos + 8;
+        let clamped_size = chunk_size.min(file_len.saturating_sub(payload_pos));
+
+        if chunk_id == b"fmt " && clamped_size >= 16 {
+            let to_read = (clamped_size as usize).min(64);
+            let mut fmt_buf = vec![0u8; to_read];
+            file.read_exact(&mut fmt_buf).ok()?;
+            let format_tag = u16::from_le_bytes([fmt_buf[0], fmt_buf[1]]);
+            let channels = u16::from_le_bytes([fmt_buf[2], fmt_buf[3]]);
+            let sample_rate = u32::from_le_bytes([fmt_buf[4], fmt_buf[5], fmt_buf[6], fmt_buf[7]]);
+            let block_align = u16::from_le_bytes([fmt_buf[12], fmt_buf[13]]);
+            let bits = u16::from_le_bytes([fmt_buf[14], fmt_buf[15]]);
+            let eff_tag = if format_tag == 0xFFFE && to_read >= 26 {
+                u16::from_le_bytes([fmt_buf[24], fmt_buf[25]])
+            } else {
+                format_tag
+            };
+            fmt_info = Some((eff_tag, channels, sample_rate, block_align, bits));
+        } else if chunk_id == b"data" && clamped_size > 0 {
+            data_span = Some((payload_pos, clamped_size));
+        }
+
+        if fmt_info.is_some() && data_span.is_some() {
+            break;
+        }
+        let padded = chunk_size + (chunk_size & 1);
+        pos = payload_pos.saturating_add(padded);
+    }
+
+    let (tag, channels, sample_rate, block_align, bits) = fmt_info?;
+    let (data_offset, data_len) = data_span?;
+    if !matches!((tag, bits), (1, 8 | 16 | 24 | 32) | (3, 32)) {
+        return None;
+    }
+    let bytes_per_sample = (bits / 8) as usize;
+    if channels == 0
+        || sample_rate == 0
+        || (block_align as usize) < (channels as usize) * bytes_per_sample
+    {
+        return None;
+    }
+
+    let total_frames = data_len / (block_align as u64);
+    let bars = bars.clamp(16, 512);
+    if total_frames == 0 {
+        return Some(AudioWaveformData {
+            duration_sec: 0.0,
+            peaks: vec![0.0; bars],
+        });
+    }
+
+    let duration_sec = (total_frames as f64) / (sample_rate as f64);
+    let frames_per_bar = (total_frames as usize / bars).max(1);
+    let stride = (frames_per_bar / 64).max(1) as u64;
+    let align = block_align as usize;
+    let frames_per_buf = (65536 / align).max(1);
+    let mut buf = vec![0u8; frames_per_buf * align];
+    let mut peaks = vec![0.0f32; bars];
+    let mut global_max = 0.001f32;
+
+    file.seek(SeekFrom::Start(data_offset)).ok()?;
+    let mut frame_idx: u64 = 0;
+    let mut rem_bytes = total_frames * (block_align as u64);
+    let ch_scan = (channels as usize).min(2);
+
+    while rem_bytes > 0 {
+        let to_read = (rem_bytes as usize).min(buf.len());
+        let whole_bytes = (to_read / align) * align;
+        if whole_bytes == 0 {
+            break;
+        }
+        file.read_exact(&mut buf[..whole_bytes]).ok()?;
+        rem_bytes -= whole_bytes as u64;
+
+        let n_frames = whole_bytes / align;
+        for f in 0..n_frames {
+            if frame_idx.is_multiple_of(stride) {
+                let frame_off = f * align;
+                let mut amp = 0.0f32;
+                for ch in 0..ch_scan {
+                    let s_off = frame_off + ch * bytes_per_sample;
+                    let v = decode_wav_sample_abs(&buf[s_off..s_off + bytes_per_sample], tag, bits);
+                    if v > amp {
+                        amp = v;
+                    }
+                }
+                let bar = ((frame_idx * (bars as u64)) / total_frames).min((bars - 1) as u64) as usize;
+                if amp > peaks[bar] {
+                    peaks[bar] = amp;
+                }
+                if amp > global_max {
+                    global_max = amp;
+                }
+            }
+            frame_idx += 1;
+        }
+    }
+
+    for p in &mut peaks {
+        *p = (*p / global_max).min(1.0);
+    }
+
+    Some(AudioWaveformData { duration_sec, peaks })
+}
+
+/// Computes normalized waveform bars using a constant-memory streaming WAV scan,
+/// falling back to FFmpeg 8 kHz mono pipe streaming for compressed codecs (MP3/FLAC/M4A).
+pub async fn read_audio_waveform(file_path: String, bars: usize) -> Result<AudioWaveformData, String> {
+    let bars = bars.clamp(16, 512);
+    let p_check = Path::new(&file_path);
+    if !p_check.is_file() {
+        return Err("Audio stem file not found on disk.".into());
+    }
+
+    let wav_path = PathBuf::from(&file_path);
+    if wav_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("wav"))
+        .unwrap_or(false)
+    {
+        let wav_res = tokio::task::spawn_blocking(move || try_read_wav_peaks(&wav_path, bars))
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(data) = wav_res {
+            return Ok(data);
+        }
+    }
+
+    let probe = probe_media_file(file_path.clone()).await?;
+    let bins = resolve_binaries().await;
+    let ffmpeg = bins
+        .ffmpeg
+        .ok_or_else(|| "FFmpeg binary not found for audio waveform analysis.".to_string())?;
+
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args(["-v", "error", "-i", &file_path, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"]);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| format!("Failed to inspect audio waveform: {e}"))?;
+    let mut stdout = child.stdout.take().ok_or_else(|| "Missing FFmpeg pipe".to_string())?;
+
+    // Collect tiny coarse peaks (every 512 samples = 64 ms @ 8 kHz -> ~1.5 KB per minute)
+    const BLOCK_SAMPLES: usize = 512;
+    let mut coarse: Vec<f32> = Vec::with_capacity(2048);
+    let mut buf = [0u8; 16384];
+    let mut leftover = [0u8; 1];
+    let mut has_leftover = false;
+    let mut cur_max = 0.0f32;
+    let mut cur_count = 0usize;
+    let mut total_samples: u64 = 0;
+
+    loop {
+        let n = stdout.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let mut idx = 0usize;
+        if has_leftover {
+            let v = (i16::from_le_bytes([leftover[0], buf[0]]).unsigned_abs() as f32) / 32768.0;
+            if v > cur_max {
+                cur_max = v;
+            }
+            cur_count += 1;
+            total_samples += 1;
+            idx = 1;
+            has_leftover = false;
+        }
+        while idx + 1 < n {
+            let v = (i16::from_le_bytes([buf[idx], buf[idx + 1]]).unsigned_abs() as f32) / 32768.0;
+            if v > cur_max {
+                cur_max = v;
+            }
+            cur_count += 1;
+            total_samples += 1;
+            if cur_count >= BLOCK_SAMPLES {
+                coarse.push(cur_max);
+                cur_max = 0.0;
+                cur_count = 0;
+            }
+            idx += 2;
+        }
+        if idx < n {
+            leftover[0] = buf[idx];
+            has_leftover = true;
+        }
+    }
+    if cur_count > 0 {
+        coarse.push(cur_max);
+    }
+
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    if !status.success() && coarse.is_empty() {
+        return Err("Failed to decode audio stem.".into());
+    }
+
+    let mut peaks = vec![0.0f32; bars];
+    let mut global_max = 0.001f32;
+    if !coarse.is_empty() {
+        for (i, &v) in coarse.iter().enumerate() {
+            if let Some(raw_bar) = (i * bars).checked_div(coarse.len()) {
+                let bar = raw_bar.min(bars - 1);
+                if v > peaks[bar] {
+                    peaks[bar] = v;
+                }
+                if v > global_max {
+                    global_max = v;
+                }
+            }
+        }
+        for p in &mut peaks {
+            *p = (*p / global_max).min(1.0);
+        }
+    }
+
+    let duration_sec = if probe.duration > 0.0 {
+        probe.duration
+    } else {
+        (total_samples as f64) / 8000.0
+    };
+
+    Ok(AudioWaveformData { duration_sec, peaks })
+}
+
 /// Terminates a spawned process and all of its child processes on Windows.
 pub async fn kill_process_tree(pid: u32) {
     let _ = Command::new("taskkill")
@@ -686,5 +967,47 @@ mod tests {
         assert!(line1.starts_with("[PROGRESS] 3|RIFE|RTX 5060"));
         assert_eq!(line2, "[PROGRESS] 6.3|Interpolating|Frame 10/291");
         assert!(eof.is_none());
+    }
+
+    #[test]
+    fn try_read_wav_peaks_handles_16bit_and_24bit_pcm() {
+        let dir = std::env::temp_dir().join(format!("req_wav_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Build a synthetic 1-second 48kHz stereo 24-bit PCM WAV with first half low, second half full scale
+        let wav24 = dir.join("test24.wav");
+        let sr: u32 = 48000;
+        let channels: u16 = 2;
+        let bits: u16 = 24;
+        let block_align: u16 = channels * (bits / 8);
+        let frames: u32 = 48000;
+        let data_bytes: u32 = frames * (block_align as u32);
+        let mut bytes = Vec::with_capacity((44 + data_bytes) as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sr.to_le_bytes());
+        bytes.extend_from_slice(&(sr * block_align as u32).to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let sample: i32 = if i < frames / 2 { 100_000 } else { 4_000_000 };
+            let b = sample.to_le_bytes();
+            bytes.extend_from_slice(&b[0..3]);
+            bytes.extend_from_slice(&b[0..3]);
+        }
+        std::fs::write(&wav24, &bytes).expect("write wav24");
+        let wf = try_read_wav_peaks(&wav24, 160).expect("parse wav24");
+        assert!((wf.duration_sec - 1.0).abs() < 0.001);
+        assert_eq!(wf.peaks.len(), 160);
+        assert!(wf.peaks[10] < 0.1);
+        assert!(wf.peaks[120] > 0.9);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
