@@ -407,6 +407,17 @@ async fn cancel_separation_cmd(id: String) -> bool {
 }
 
 #[tauri::command]
+async fn save_separated_stem_cmd(
+    source_path: String,
+    output_dir: String,
+    target_format: String,
+) -> Result<String, String> {
+    let norm_src = normalize_win_path(&source_path);
+    let norm_out = normalize_win_path(&output_dir);
+    separator::save_separated_stem(norm_src, norm_out, target_format).await
+}
+
+#[tauri::command]
 fn start_convert_cmd(app: AppHandle, req: ConvertRequest) {
     let cfg = settings_snapshot();
     tauri::async_runtime::spawn(async move {
@@ -658,6 +669,7 @@ pub fn run() {
             cancel_download_cmd,
             start_separation_cmd,
             cancel_separation_cmd,
+            save_separated_stem_cmd,
             start_convert_cmd,
             start_clip_cmd,
             cancel_ffmpeg_cmd,

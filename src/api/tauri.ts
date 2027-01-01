@@ -132,6 +132,8 @@ export const requiemApi = {
     cancelDownload: (id: string) => invoke<boolean>('cancel_download_cmd', { id }),
     startSeparation: (req: SeparationRequest) => invoke<void>('start_separation_cmd', { req }),
     cancelSeparation: (id: string) => invoke<boolean>('cancel_separation_cmd', { id }),
+    saveSeparatedStem: (sourcePath: string, outputDir: string, targetFormat: string) =>
+      invoke<string>('save_separated_stem_cmd', { sourcePath, outputDir, targetFormat }),
     startConvert: (req: ConvertRequest) => invoke<void>('start_convert_cmd', { req }),
     startClip: (req: ClipRequest) => invoke<void>('start_clip_cmd', { req }),
     cancelFfmpeg: (id: string) => invoke<boolean>('cancel_ffmpeg_cmd', { id }),

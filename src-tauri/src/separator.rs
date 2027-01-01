@@ -11,16 +11,144 @@ use tokio::process::Command;
 static ACTIVE_SEPARATIONS: Lazy<Mutex<HashMap<String, u32>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
+fn staging_root_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("requiem_stems")
+}
+
+fn prune_staged_stems(keep: usize) {
+    let root = staging_root_dir();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let mut dirs: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                let mtime = e
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                Some((mtime, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if dirs.len() <= keep {
+        return;
+    }
+    dirs.sort_by_key(|(t, _)| *t);
+    for (_, old_dir) in dirs.iter().take(dirs.len() - keep) {
+        let _ = std::fs::remove_dir_all(old_dir);
+    }
+}
+
+fn next_available_stem_path(out_dir: &std::path::Path, file_name: &str) -> std::path::PathBuf {
+    let candidate = out_dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let p = std::path::Path::new(file_name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("stem");
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+    for idx in 2..1000 {
+        let numbered = if ext.is_empty() {
+            format!("{stem} ({idx})")
+        } else {
+            format!("{stem} ({idx}).{ext}")
+        };
+        let next = out_dir.join(numbered);
+        if !next.exists() {
+            return next;
+        }
+    }
+    out_dir.join(format!(
+        "{stem}_{}.{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        ext
+    ))
+}
+
+pub async fn save_separated_stem(
+    source_path: String,
+    output_dir: String,
+    target_format: String,
+) -> Result<String, String> {
+    let src = std::path::PathBuf::from(&source_path);
+    if !src.is_file() {
+        return Err("Separated stem file is no longer available on disk.".into());
+    }
+    let out_dir = std::path::PathBuf::from(&output_dir);
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("Failed to create output folder: {e}"))?;
+
+    let target_ext = match target_format.trim().to_ascii_lowercase().as_str() {
+        "mp3" => "mp3",
+        _ => "wav",
+    };
+    let stem_base = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("stem")
+        .to_string();
+    let dest = next_available_stem_path(&out_dir, &format!("{stem_base}.{target_ext}"));
+
+    let src_ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if src_ext == target_ext {
+        tokio::fs::copy(&src, &dest)
+            .await
+            .map_err(|e| format!("Failed to save stem: {e}"))?;
+        return Ok(dest.to_string_lossy().to_string());
+    }
+
+    let bins = resolve_binaries().await;
+    let ffmpeg = bins
+        .ffmpeg
+        .ok_or_else(|| "FFmpeg binary not found for format conversion.".to_string())?;
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args(["-y", "-i", &source_path, "-ar", "48000"]);
+    if target_ext == "mp3" {
+        cmd.args(["-c:a", "libmp3lame", "-b:a", "320k"]);
+    } else {
+        cmd.args(["-c:a", "pcm_s24le"]);
+    }
+    cmd.arg(dest.to_string_lossy().as_ref());
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run FFmpeg export: {e}"))?;
+    if !out.status.success() || !dest.is_file() {
+        let _ = std::fs::remove_file(&dest);
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(dest.to_string_lossy().to_string())
+}
+
 pub async fn run_separation_job<F>(req: SeparationRequest, settings: AppSettings, emit: F)
 where
     F: Fn(JobEvent) + Send + Sync + 'static,
 {
     let bins = resolve_binaries().await;
-    let out_dir = req
-        .output_dir
-        .clone()
-        .unwrap_or_else(|| settings.separation_dir.clone());
-    let _ = std::fs::create_dir_all(&out_dir);
+    prune_staged_stems(3);
+    let safe_id: String = req
+        .id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let stage_dir = staging_root_dir().join(safe_id);
+    let stage_dir_str = stage_dir.to_string_lossy().to_string();
+    let _ = std::fs::create_dir_all(&stage_dir);
 
     let Some(python) = bins.python else {
         emit(JobEvent {
@@ -76,7 +204,7 @@ where
         eta: None,
         size_text: None,
         output_path: None,
-        output_dir: Some(out_dir.clone()),
+        output_dir: None,
         vocals_path: None,
         instrumental_path: None,
             extra_json: None,
@@ -91,7 +219,7 @@ where
         "--input".into(),
         req.input_path.clone(),
         "--output-dir".into(),
-        out_dir.clone(),
+        stage_dir_str.clone(),
         "--model".into(),
         req.model.clone(),
         "--quality".into(),
@@ -221,23 +349,22 @@ where
                         finished_cleanly = true;
                         let vocals = v["vocals"].as_str().map(str::to_string);
                         let inst = v["instrumental"].as_str().map(str::to_string);
-                        let main_out = vocals.clone().or_else(|| inst.clone());
                         emit(JobEvent {
                             id: req.id.clone(),
                             kind: "separation".into(),
                             status: "completed".into(),
                             progress: Some(100.0),
-                            stage: Some("Completed (worker unloaded)".into()),
+                            stage: Some("Ready to preview".into()),
                             speed: None,
                             eta: None,
                             size_text: None,
-                            output_path: main_out,
-                            output_dir: Some(out_dir.clone()),
+                            output_path: None,
+                            output_dir: None,
                             vocals_path: vocals,
                             instrumental_path: inst,
                             extra_json: None,
                             error: None,
-                            log_line: Some("Separation complete. Worker unloaded cleanly (0 MB idle RAM/VRAM).".into()),
+                            log_line: Some("Stems ready in preview. Save Vocals or Instrumental when ready.".into()),
                             ..Default::default()
                         });
                         continue;
@@ -338,4 +465,44 @@ pub async fn cancel_separation_job(id: &str) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn save_separated_stem_creates_dir_lazily_and_handles_collisions() {
+        let base = std::env::temp_dir().join(format!("req_save_stem_test_{}", std::process::id()));
+        let stage = base.join("stage");
+        let out_dir = base.join("nested_output");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&stage).expect("stage dir");
+
+        let src = stage.join("song [Vocals].wav");
+        std::fs::write(&src, b"RIFF0000WAVEfmt ").expect("write src");
+
+        assert!(!out_dir.exists());
+        let saved1 = save_separated_stem(
+            src.to_string_lossy().to_string(),
+            out_dir.to_string_lossy().to_string(),
+            "wav".into(),
+        )
+        .await
+        .expect("first save");
+        assert!(saved1.ends_with("song [Vocals].wav"));
+        assert!(std::path::Path::new(&saved1).is_file());
+
+        let saved2 = save_separated_stem(
+            src.to_string_lossy().to_string(),
+            out_dir.to_string_lossy().to_string(),
+            "wav".into(),
+        )
+        .await
+        .expect("second save");
+        assert!(saved2.ends_with("song [Vocals] (2).wav"));
+        assert!(std::path::Path::new(&saved2).is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

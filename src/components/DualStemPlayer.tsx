@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
-import { FolderOpen, Pause, Play, RotateCcw, X } from 'lucide-react';
+import { Pause, Play, RotateCcw, X } from 'lucide-react';
 import { requiemApi } from '../api/tauri';
 
 interface DualStemPlayerProps {
@@ -8,6 +8,7 @@ interface DualStemPlayerProps {
   instrumentalPath?: string;
   outputDir?: string;
   onClear?: () => void;
+  footer?: React.ReactNode;
 }
 
 interface StemMediaHandle {
@@ -77,8 +78,8 @@ function disposeStemHandle(handle: StemMediaHandle | null): void {
 export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
   vocalsPath,
   instrumentalPath,
-  outputDir,
   onClear,
+  footer,
 }) => {
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -503,7 +504,7 @@ export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
           {hasAnyStem && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginRight: '6px', color: 'var(--ink-muted)', fontSize: '11px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginRight: '4px', color: 'var(--ink-muted)', fontSize: '11px' }}>
               <span className="rq-kbd">SPACE</span>
               <span>Play</span>
               <span className="rq-kbd">1</span>
@@ -518,22 +519,12 @@ export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
             <button
               type="button"
               className="rq-btn-ghost"
-              style={{ height: '32px', padding: '0 10px' }}
+              style={{ height: '30px', padding: '0 10px', fontSize: '12px' }}
               onClick={onClear}
               title="Unload loaded stems"
             >
               <X size={13} />
               <span>Clear</span>
-            </button>
-          )}
-          {outputDir && (
-            <button
-              type="button"
-              className="rq-btn-ghost"
-              onClick={() => void requiemApi.fs.openFolder(outputDir)}
-            >
-              <FolderOpen size={14} />
-              <span>Open Stems Folder</span>
             </button>
           )}
         </div>
@@ -566,16 +557,6 @@ export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
                 >
                   S
                 </button>
-                {vocalsPath && (
-                  <button
-                    type="button"
-                    className="rq-mini-btn"
-                    onClick={() => void requiemApi.fs.revealFile(vocalsPath)}
-                    title="Reveal Vocals file"
-                  >
-                    <FolderOpen size={11} />
-                  </button>
-                )}
               </div>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -649,16 +630,6 @@ export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
                 >
                   S
                 </button>
-                {instrumentalPath && (
-                  <button
-                    type="button"
-                    className="rq-mini-btn"
-                    onClick={() => void requiemApi.fs.revealFile(instrumentalPath)}
-                    title="Reveal Instrumental file"
-                  >
-                    <FolderOpen size={11} />
-                  </button>
-                )}
               </div>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -706,6 +677,8 @@ export const DualStemPlayer: React.FC<DualStemPlayerProps> = ({
           </div>
         </div>
       </div>
+
+      {footer}
     </section>
   );
 };

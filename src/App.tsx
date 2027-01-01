@@ -227,11 +227,7 @@ export const App: React.FC = () => {
         const displayTitle = ev.title || targetJob?.title || 'Media';
         if (ev.kind === 'separation') {
           void refreshEngine();
-          pushToast(
-            `Vocals separated: ${displayTitle}`,
-            'Open',
-            ev.outputDir ? () => void requiemApi.fs.openFolder(ev.outputDir!) : undefined
-          );
+          pushToast(`Stems ready to preview: ${displayTitle}`);
         } else {
           pushToast(
             `Finished: ${displayTitle}`,
@@ -360,12 +356,33 @@ export const App: React.FC = () => {
       progress: 2,
       stage: 'Initializing',
       sourceInputPath: req.inputPath,
-      outputDir: req.outputDir,
       logs: [],
       createdAt: Date.now(),
     });
     void requiemApi.jobs.startSeparation(req);
   }, [enqueueJob]);
+
+  const handleMarkSeparationSaved = useCallback(
+    (savedPath: string, outputDir: string, stemSourcePath: string) => {
+      setJobs((prev) =>
+        prev.map((j) => {
+          if (
+            j.kind !== 'separation' ||
+            (j.vocalsPath !== stemSourcePath && j.instrumentalPath !== stemSourcePath)
+          ) {
+            return j;
+          }
+          return {
+            ...j,
+            stage: 'Saved',
+            outputPath: savedPath,
+            outputDir,
+          };
+        })
+      );
+    },
+    []
+  );
 
   const handleStartSvfi = useCallback((req: SvfiRequest, clipTitle: string) => {
     const capTag = req.removeCaptions ? ' · Clean Text' : '';
@@ -574,7 +591,8 @@ export const App: React.FC = () => {
                 latestCompleted={latestSepForPlayer}
                 onStartSeparation={handleStartSeparation}
                 onCancelSeparation={(id) => void requiemApi.jobs.cancelSeparation(id)}
-                onNotify={(msg) => pushToast(msg)}
+                onMarkStemSaved={handleMarkSeparationSaved}
+                onNotify={(msg, actionLabel, onAction) => pushToast(msg, actionLabel, onAction)}
               />
             )}
 

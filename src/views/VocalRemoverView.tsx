@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
   AudioLines,
-  ChevronDown,
-  ChevronUp,
+  Check,
+  Download,
   FileAudio,
   Film,
   FolderOpen,
@@ -19,7 +19,6 @@ import type {
   QueueJob,
   SeparationFormat,
   SeparationModelId,
-  SeparationOutputMode,
   SeparationRequest,
   VocalRemoverPreferences,
 } from '../types/requiem';
@@ -37,24 +36,19 @@ interface VocalRemoverViewProps {
   latestCompleted: QueueJob | undefined;
   onStartSeparation: (req: SeparationRequest, fileName: string) => void;
   onCancelSeparation: (id: string) => void;
-  onNotify: (message: string) => void;
+  onMarkStemSaved?: (savedPath: string, outputDir: string, stemSourcePath: string) => void;
+  onNotify: (message: string, actionLabel?: string, onAction?: () => void) => void;
 }
 
-const MODELS: Array<{ id: SeparationModelId; name: string; desc: string; tag: string }> = [
-  { id: 'mel_band_roformer', name: 'Mel-Band RoFormer', desc: 'Cleanest vocal & instrumental isolation (Best)', tag: 'BEST' },
-  { id: 'mdx_inst_hq', name: 'MDX-Net Inst HQ 3', desc: 'Fast GPU separation via DirectML ONNX', tag: 'FAST GPU' },
-  { id: 'htdemucs_ft', name: 'HTDemucs v4 FT', desc: 'Hybrid transformer, strong bass & drum balance', tag: 'BALANCED' },
+const MODELS: Array<{ id: SeparationModelId; name: string; desc: string }> = [
+  { id: 'mel_band_roformer', name: 'Mel-Band RoFormer', desc: 'Cleanest vocal & instrumental separation' },
+  { id: 'mdx_inst_hq', name: 'MDX-Net Inst HQ 3', desc: 'Fast GPU separation via DirectML' },
+  { id: 'htdemucs_ft', name: 'HTDemucs v4 FT', desc: 'Balanced hybrid transformer model' },
 ];
 
 const FORMATS: Array<{ value: SeparationFormat; label: string }> = [
   { value: 'wav', label: 'WAV (Lossless)' },
   { value: 'mp3', label: 'MP3 (320k)' },
-];
-
-const MODES: Array<{ value: SeparationOutputMode; label: string }> = [
-  { value: 'both', label: 'Both Stems' },
-  { value: 'vocals', label: 'Vocals Only' },
-  { value: 'instrumental', label: 'Inst Only' },
 ];
 
 function formatDuration(sec: number): string {
@@ -81,10 +75,13 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
   latestCompleted,
   onStartSeparation,
   onCancelSeparation,
+  onMarkStemSaved,
   onNotify,
 }) => {
   const [probe, setProbe] = useState<MediaProbeResult | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [savingStem, setSavingStem] = useState<'vocals' | 'instrumental' | null>(null);
+  const [savedKeys, setSavedKeys] = useState<Record<string, boolean>>({});
 
   const prefs = settings.uiPreferences.vocalRemover;
   const activeModel: SeparationModelId =
@@ -142,8 +139,7 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
                 inputPath: p,
                 model: activeModel,
                 format: activeFormat,
-                outputMode: prefs.outputMode,
-                outputDir: settings.separationDir,
+                outputMode: 'both',
               },
               name
             );
@@ -152,7 +148,7 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
         }
       }
     });
-  }, [activeModel, activeFormat, prefs.outputMode, settings.separationDir]);
+  }, [activeModel, activeFormat]);
 
   useEffect(() => {
     if (latestCompleted?.status === 'completed' && (latestCompleted.vocalsPath || latestCompleted.instrumentalPath)) {
@@ -163,6 +159,10 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
       });
     }
   }, [latestCompleted?.id, latestCompleted?.status]);
+
+  useEffect(() => {
+    setSavedKeys({});
+  }, [loadedStems.vocalsPath, loadedStems.instrumentalPath, activeFormat, settings.separationDir]);
 
   const handlePickFile = async () => {
     const picked = await requiemApi.fs.pickMediaFile();
@@ -177,8 +177,7 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
         inputPath: probe.path,
         model: activeModel,
         format: activeFormat,
-        outputMode: prefs.outputMode,
-        outputDir: settings.separationDir,
+        outputMode: 'both',
       },
       probe.fileName
     );
@@ -191,20 +190,148 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
     }
   };
 
+  const handleSaveStem = async (kind: 'vocals' | 'instrumental') => {
+    const srcPath = kind === 'vocals' ? loadedStems.vocalsPath : loadedStems.instrumentalPath;
+    if (!srcPath || savingStem) return;
+    setSavingStem(kind);
+    try {
+      const savedPath = await requiemApi.jobs.saveSeparatedStem(
+        srcPath,
+        settings.separationDir,
+        activeFormat
+      );
+      setSavedKeys((prev) => ({ ...prev, [kind]: true }));
+      onMarkStemSaved?.(savedPath, settings.separationDir, srcPath);
+      const savedName = savedPath.split(/[\\/]/).pop() || 'stem';
+      onNotify(`Saved ${savedName}`, 'Reveal', () =>
+        void requiemApi.fs.revealFile(savedPath, settings.separationDir)
+      );
+    } catch (e) {
+      onNotify(typeof e === 'string' ? e : 'Failed to save stem.');
+    } finally {
+      setSavingStem(null);
+    }
+  };
+
   const shownJob = activeJob || latestCompleted;
+  const hasFailed = !activeJob && shownJob?.status === 'failed' && Boolean(shownJob.error);
+  const vocalsSaved = Boolean(savedKeys.vocals);
+  const instSaved = Boolean(savedKeys.instrumental);
+
+  const exportFooter = (
+    <div
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '12px',
+        flexWrap: 'wrap',
+        paddingTop: '4px',
+      }}
+    >
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '8px',
+          minWidth: 0,
+          flex: '1 1 280px',
+        }}
+      >
+        <div
+          className="mono"
+          style={{
+            backgroundColor: 'var(--bg-control)',
+            borderRadius: '8px',
+            padding: '0 12px',
+            height: '34px',
+            lineHeight: '34px',
+            fontSize: '12px',
+            color: 'var(--ink-secondary)',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+            minWidth: 0,
+            flex: '1 1 auto',
+          }}
+          title={settings.separationDir}
+        >
+          {settings.separationDir}
+        </div>
+        <button
+          type="button"
+          className="rq-btn-ghost"
+          style={{ height: '34px', padding: '0 12px', flexShrink: 0 }}
+          onClick={handleChangeFolder}
+        >
+          Change
+        </button>
+        <button
+          type="button"
+          className="rq-btn-ghost"
+          style={{ height: '34px', padding: '0 10px', flexShrink: 0 }}
+          onClick={() => void requiemApi.fs.openFolder(settings.separationDir)}
+          title="Open output folder"
+        >
+          <FolderOpen size={14} />
+        </button>
+      </div>
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+        <button
+          type="button"
+          className="rq-btn-ghost"
+          style={{
+            height: '34px',
+            padding: '0 14px',
+            backgroundColor: loadedStems.instrumentalPath ? 'var(--bg-active)' : undefined,
+            color: loadedStems.instrumentalPath ? 'var(--ink-primary)' : undefined,
+          }}
+          disabled={!loadedStems.instrumentalPath || Boolean(savingStem)}
+          onClick={() => void handleSaveStem('instrumental')}
+        >
+          {instSaved ? <Check size={14} /> : <Download size={14} />}
+          <span>
+            {savingStem === 'instrumental'
+              ? 'Saving...'
+              : instSaved
+                ? 'Saved Instrumental'
+                : 'Save Instrumental'}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className="rq-btn-cta"
+          style={{ height: '34px', padding: '0 16px' }}
+          disabled={!loadedStems.vocalsPath || Boolean(savingStem)}
+          onClick={() => void handleSaveStem('vocals')}
+        >
+          {vocalsSaved ? <Check size={14} /> : <Download size={14} />}
+          <span>
+            {savingStem === 'vocals'
+              ? 'Saving...'
+              : vocalsSaved
+                ? 'Saved Vocals'
+                : 'Save Vocals'}
+          </span>
+        </button>
+      </div>
+    </div>
+  );
 
   return (
     <div className="rq-main-inner">
       <div className="rq-page-header">
         <div>
           <h1 className="rq-page-title">Vocal Remover</h1>
-          <p className="rq-page-subtitle">Separate vocals & instrumentals</p>
+          <p className="rq-page-subtitle">Separate, preview, and save vocals or instrumentals</p>
         </div>
       </div>
 
       <div className="rq-vocal-grid">
-        {/* Left: Source & Worker Console */}
-        <section className="rq-card rq-stagger-1" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+        {/* Left: Source Input (+ Live Progress only while active/errored) */}
+        <section className="rq-card rq-stagger-1" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
           <div className="rq-card-title" style={{ marginBottom: 0 }}>
             <span>Source Track</span>
             {probe && (
@@ -233,15 +360,15 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
             <button
               type="button"
               className={`rq-dropzone ${dragging ? 'dragging' : ''}`}
-              style={{ flex: 1 }}
+              style={{ flex: 1, minHeight: '210px' }}
               onClick={() => void handlePickFile()}
             >
               <Upload size={22} aria-hidden="true" style={{ color: 'var(--ink-secondary)' }} />
               <div style={{ fontSize: '14px', fontWeight: 600 }}>Drop audio or video here</div>
               <div style={{ fontSize: '12px', color: 'var(--ink-muted)' }}>
-                MP3, WAV, FLAC, M4A, OGG · MP4, MKV, MOV, WEBM
+                MP3, WAV, FLAC, M4A · MP4, MKV, MOV
               </div>
-              <span className="rq-btn-ghost" style={{ marginTop: '6px', pointerEvents: 'none' }}>
+              <span className="rq-btn-ghost" style={{ marginTop: '4px', pointerEvents: 'none' }}>
                 Browse File
               </span>
             </button>
@@ -250,7 +377,8 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
               type="button"
               className={`rq-dropzone ${dragging ? 'dragging' : ''}`}
               style={{
-                minHeight: '132px',
+                flex: 1,
+                minHeight: '160px',
                 alignItems: 'stretch',
                 justifyContent: 'space-between',
                 textAlign: 'left',
@@ -291,7 +419,7 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
                 </div>
               </div>
 
-              <div className="rq-meta-pills" style={{ marginTop: '8px' }}>
+              <div className="rq-meta-pills" style={{ marginTop: '10px' }}>
                 <span className="rq-meta-badge">{formatDuration(probe.duration)}</span>
                 <span className="rq-meta-badge">{(probe.sampleRate / 1000).toFixed(1)} kHz</span>
                 <span className="rq-meta-badge">{probe.channels}ch</span>
@@ -300,229 +428,126 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
             </button>
           )}
 
-          {/* Worker Telemetry Well */}
-          <div
-            style={{
-              backgroundColor: 'var(--bg-rail)',
-              borderRadius: '10px',
-              padding: '14px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '10px',
-              marginTop: 'auto',
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
-              <span className="mono" style={{ fontSize: '22px', fontWeight: 600 }}>
-                {shownJob ? `${Math.round(shownJob.progress)}%` : '0%'}
-              </span>
-              <span className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-secondary)' }}>
-                {shownJob ? shownJob.stage.toUpperCase() : 'STANDBY'}
-              </span>
-            </div>
-
-            <div className={`rq-progress-track ${shownJob?.status === 'running' ? 'is-running' : ''}`}>
-              <div
-                className="rq-progress-fill"
-                style={{ transform: `scaleX(${(shownJob?.progress ?? 0) / 100})` }}
-              />
-            </div>
-
-            {shownJob?.error && (
-              <div style={{ padding: '8px 10px', borderRadius: '8px', backgroundColor: 'var(--bg-active)', fontSize: '12px' }}>
-                {shownJob.error}
-              </div>
-            )}
-
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-              <div style={{ display: 'flex', gap: '8px' }}>
-                {activeJob && (
-                  <button
-                    type="button"
-                    className="rq-btn-ghost"
-                    style={{ height: '30px', fontSize: '12px' }}
-                    onClick={() => onCancelSeparation(activeJob.id)}
-                  >
-                    <Square size={12} />
-                    <span>Cancel</span>
-                  </button>
-                )}
-              </div>
-
-              <button
-                type="button"
-                aria-expanded={prefs.showLog}
-                className="rq-btn-ghost"
-                style={{ height: '28px', fontSize: '11.5px', color: 'var(--ink-secondary)' }}
-                onClick={() => updatePrefs({ showLog: !prefs.showLog })}
-              >
-                <span>Engine Log</span>
-                {prefs.showLog ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-              </button>
-            </div>
-
-            <div className={`rq-accordion ${prefs.showLog ? 'open' : ''}`}>
-              <div className="rq-accordion-inner">
-                <div
-                  className="mono"
-                  style={{
-                    backgroundColor: 'var(--bg-void)',
-                    borderRadius: '8px',
-                    padding: '10px',
-                    maxHeight: '120px',
-                    overflowY: 'auto',
-                    fontSize: '11px',
-                    color: 'var(--ink-secondary)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '3px',
-                  }}
+          {activeJob && (
+            <div
+              style={{
+                backgroundColor: 'var(--bg-rail)',
+                borderRadius: '10px',
+                padding: '12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                <span className="mono" style={{ fontSize: '12px', color: 'var(--ink-primary)' }}>
+                  {activeJob.stage} · {Math.round(activeJob.progress)}%
+                </span>
+                <button
+                  type="button"
+                  className="rq-btn-ghost"
+                  style={{ height: '26px', padding: '0 10px', fontSize: '11.5px' }}
+                  onClick={() => onCancelSeparation(activeJob.id)}
                 >
-                  {shownJob && shownJob.logs.length > 0 ? (
-                    shownJob.logs.slice(-25).map((l, i) => <div key={i}>{l}</div>)
-                  ) : (
-                    <div style={{ color: 'var(--ink-muted)' }}>No active worker output.</div>
-                  )}
-                </div>
+                  <Square size={11} />
+                  <span>Cancel</span>
+                </button>
+              </div>
+              <div className="rq-progress-track is-running">
+                <div
+                  className="rq-progress-fill"
+                  style={{ transform: `scaleX(${activeJob.progress / 100})` }}
+                />
               </div>
             </div>
-          </div>
+          )}
+
+          {hasFailed && (
+            <div
+              style={{
+                padding: '10px 12px',
+                borderRadius: '8px',
+                backgroundColor: 'var(--bg-active)',
+                fontSize: '12px',
+                color: 'var(--ink-primary)',
+              }}
+            >
+              {shownJob?.error}
+            </div>
+          )}
         </section>
 
-        {/* Right Column: Clean Separation Engine + Dedicated Output Folder */}
-        <div className="rq-col-stack">
-          <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-            <div className="rq-card-title" style={{ marginBottom: '-4px' }}>
-              <span>Separation Engine</span>
-            </div>
+        {/* Right: Clean Model + Export Format + Separate CTA */}
+        <section className="rq-card rq-stagger-2" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+          <div className="rq-card-title" style={{ marginBottom: '-2px' }}>
+            <span>Separation Model</span>
+          </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-              {MODELS.map((m) => {
-                const active = activeModel === m.id;
-                const cached = Boolean(engineStatus?.cachedModels?.[m.id]);
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    aria-pressed={active}
-                    className={`rq-model-item ${active ? 'active' : ''}`}
-                    onClick={() => updatePrefs({ model: m.id })}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
-                        <span style={{ fontSize: '13px', fontWeight: 600 }}>{m.name}</span>
-                        {cached && (
-                          <span
-                            className="mono"
-                            style={{
-                              fontSize: '9.5px',
-                              padding: '1px 5px',
-                              borderRadius: '4px',
-                              backgroundColor: active ? 'rgba(0,0,0,0.14)' : 'var(--bg-active)',
-                              color: active ? '#050505' : 'var(--ink-secondary)',
-                            }}
-                          >
-                            CACHED
-                          </span>
-                        )}
-                      </div>
-                      <div className="rq-model-sub" style={{ fontSize: '11.5px', color: active ? '#404040' : 'var(--ink-secondary)' }}>
-                        {m.desc}
-                      </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+            {MODELS.map((m) => {
+              const active = activeModel === m.id;
+              const cached = Boolean(engineStatus?.cachedModels?.[m.id]);
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  aria-pressed={active}
+                  className={`rq-model-item ${active ? 'active' : ''}`}
+                  onClick={() => updatePrefs({ model: m.id })}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
+                      <span style={{ fontSize: '13px', fontWeight: 600 }}>{m.name}</span>
+                      {cached && (
+                        <span
+                          className="mono"
+                          style={{
+                            fontSize: '9.5px',
+                            padding: '1px 5px',
+                            borderRadius: '4px',
+                            backgroundColor: active ? 'rgba(0,0,0,0.14)' : 'var(--bg-active)',
+                            color: active ? '#050505' : 'var(--ink-secondary)',
+                          }}
+                        >
+                          READY
+                        </span>
+                      )}
                     </div>
-                    <span
-                      className="mono"
-                      style={{
-                        fontSize: '10.5px',
-                        fontWeight: 600,
-                        padding: '3px 7px',
-                        borderRadius: '6px',
-                        backgroundColor: active ? 'rgba(0,0,0,0.12)' : 'var(--bg-card)',
-                        color: active ? '#050505' : 'var(--ink-secondary)',
-                        flexShrink: 0,
-                      }}
+                    <div
+                      className="rq-model-sub"
+                      style={{ fontSize: '11.5px', color: active ? '#404040' : 'var(--ink-secondary)' }}
                     >
-                      {m.tag}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+                      {m.desc}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
 
-            <div>
-              <div style={{ fontSize: '11.5px', color: 'var(--ink-secondary)', marginBottom: '6px', fontWeight: 600 }}>
-                EXPORT FORMAT
-              </div>
-              <SegmentedControl
-                options={FORMATS}
-                value={activeFormat}
-                onChange={(format) => updatePrefs({ format })}
-                variant="subtle"
-              />
+          <div>
+            <div style={{ fontSize: '11.5px', color: 'var(--ink-secondary)', marginBottom: '6px', fontWeight: 600 }}>
+              FORMAT
             </div>
+            <SegmentedControl
+              options={FORMATS}
+              value={activeFormat}
+              onChange={(format) => updatePrefs({ format })}
+              variant="subtle"
+            />
+          </div>
 
-            <div>
-              <div style={{ fontSize: '11.5px', color: 'var(--ink-secondary)', marginBottom: '6px', fontWeight: 600 }}>
-                STEMS TO SAVE
-              </div>
-              <SegmentedControl
-                options={MODES}
-                value={prefs.outputMode}
-                onChange={(outputMode) => updatePrefs({ outputMode })}
-                variant="subtle"
-              />
-            </div>
-
-            <button
-              type="button"
-              className="rq-btn-cta"
-              style={{ width: '100%' }}
-              disabled={!probe || Boolean(activeJob)}
-              onClick={handleSeparate}
-            >
-              <AudioLines size={15} />
-              <span>{activeJob ? 'Separating...' : 'Separate Vocals'}</span>
-            </button>
-          </section>
-
-          {/* Dedicated Vocals Output Folder Dock */}
-          <section className="rq-card rq-stagger-3" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-            <div className="rq-card-title" style={{ marginBottom: 0 }}>
-              <span>Vocals Output Folder</span>
-            </div>
-            <div
-              className="mono"
-              style={{
-                backgroundColor: 'var(--bg-control)',
-                borderRadius: '8px',
-                padding: '9px 12px',
-                fontSize: '12px',
-                color: 'var(--ink-secondary)',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-              title={settings.separationDir}
-            >
-              {settings.separationDir}
-            </div>
-            <div style={{ display: 'flex', gap: '8px' }}>
-              <button type="button" className="rq-btn-ghost" style={{ flex: 1 }} onClick={handleChangeFolder}>
-                <span>Change</span>
-              </button>
-              <button
-                type="button"
-                aria-expanded={prefs.showLog}
-                className="rq-btn-ghost"
-                style={{ flex: 1 }}
-                onClick={() => void requiemApi.fs.openFolder(settings.separationDir)}
-              >
-                <FolderOpen size={14} />
-                <span>Open</span>
-              </button>
-            </div>
-          </section>
-        </div>
+          <button
+            type="button"
+            className="rq-btn-cta"
+            style={{ width: '100%', marginTop: 'auto' }}
+            disabled={!probe || Boolean(activeJob)}
+            onClick={handleSeparate}
+          >
+            <AudioLines size={15} />
+            <span>{activeJob ? 'Separating...' : 'Separate Vocals'}</span>
+          </button>
+        </section>
       </div>
 
       <div className="rq-stagger-3">
@@ -531,6 +556,7 @@ export const VocalRemoverView: React.FC<VocalRemoverViewProps> = ({
           instrumentalPath={loadedStems.instrumentalPath}
           outputDir={loadedStems.outputDir || settings.separationDir}
           onClear={onClearStems}
+          footer={exportFooter}
         />
       </div>
     </div>

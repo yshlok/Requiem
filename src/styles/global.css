@@ -767,7 +767,7 @@ input[type='range'].rq-slider:focus-visible,
 
 .rq-vocal-grid {
   display: grid;
-  grid-template-columns: minmax(0, 0.9fr) minmax(340px, 1.1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 1fr);
   gap: 16px;
   align-items: stretch;
 }
