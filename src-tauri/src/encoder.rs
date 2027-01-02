@@ -126,7 +126,7 @@ async fn check_high_quality_aac_copy(ffprobe: &Path, input_path: &str) -> (bool,
             "-print_format",
             "json",
             "-select_streams",
-            "a:0",
+            "a",
             "-show_entries",
             "stream=codec_name,sample_rate,channels,bit_rate",
             input_path,
@@ -150,6 +150,10 @@ async fn check_high_quality_aac_copy(ffprobe: &Path, input_path: &str) -> (bool,
     let Some(a) = arr.first() else {
         return (false, false);
     };
+    if arr.len() > 1 {
+        // Multi-audio tracks (e.g. LFE-patched outputs) re-encode cleanly to single 320k AAC.
+        return (true, false);
+    }
 
     let codec = a["codec_name"].as_str().unwrap_or("");
     let rate = a["sample_rate"]
@@ -162,7 +166,7 @@ async fn check_high_quality_aac_copy(ffprobe: &Path, input_path: &str) -> (bool,
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
-    let can_copy = codec == "aac" && rate == 48000 && ch == 2 && br >= 280_000;
+    let can_copy = codec == "aac" && rate == 48000 && ch == 2 && br >= 310_000;
     (true, can_copy)
 }
 
@@ -235,6 +239,166 @@ where
     }
 }
 
+struct PassDirGuard(PathBuf);
+
+impl Drop for PassDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn format_crf(crf: f64) -> String {
+    let snapped = if crf.is_finite() {
+        ((crf * 4.0).round() / 4.0).clamp(0.0, 40.0)
+    } else {
+        15.0
+    };
+    if snapped <= 0.001 {
+        "0".to_string()
+    } else if (snapped - snapped.round()).abs() < 0.001 {
+        format!("{}", snapped.round() as u32)
+    } else {
+        let s = format!("{snapped:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn build_x264_params(is_lossless: bool, target_kbps: Option<u32>, vbv_maxrate_kbps: u32) -> String {
+    let base = "keyint=30:min-keyint=15:ref=1:bframes=2:b-pyramid=none";
+    if is_lossless {
+        return base.to_string();
+    }
+    let vbv_limit = if vbv_maxrate_kbps > 0 {
+        let min_vbv = target_kbps.unwrap_or(250).max(250);
+        vbv_maxrate_kbps.clamp(min_vbv, 300_000)
+    } else {
+        300_000
+    };
+    format!("{base}:vbv-bufsize={vbv_limit}:vbv-maxrate={vbv_limit}")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ffmpeg_pass<F>(
+    ffmpeg: &Path,
+    args: &[String],
+    duration_sec: f64,
+    pct_start: f64,
+    pct_span: f64,
+    stage_label: &str,
+    req_id: &str,
+    emit: &F,
+) -> Result<(), String>
+where
+    F: Fn(JobEvent) + Send + Sync + 'static,
+{
+    emit(make_event(
+        req_id,
+        "running",
+        Some(pct_start),
+        Some(stage_label),
+        None,
+        None,
+        None,
+    ));
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(args);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start FFmpeg encoder: {e}"))?;
+
+    if let Some(pid) = child.id() {
+        ACTIVE_ENCODER_PID
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(req_id.to_string(), pid);
+    }
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let err_fut = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(e) = stderr {
+            let mut r = BufReader::new(e);
+            let mut line_buf = Vec::new();
+            while let Some(l) = read_lossy_line(&mut r, &mut line_buf).await {
+                if !l.trim().is_empty() {
+                    buf = l;
+                }
+            }
+        }
+        buf
+    });
+
+    if let Some(out) = stdout {
+        let mut r = BufReader::new(out);
+        let mut line_buf = Vec::new();
+        let mut cur_speed: Option<String> = None;
+        let mut last_pct: f64 = pct_start;
+        while let Some(line) = read_lossy_line(&mut r, &mut line_buf).await {
+            if CANCELLED_ENCODER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(req_id)
+            {
+                let _ = cancel_encoder_job(req_id).await;
+                return Err("Cancelled by user.".into());
+            }
+            let trimmed = line.trim();
+            if let Some(sp) = trimmed.strip_prefix("speed=") {
+                let s = sp.trim();
+                if !s.is_empty() && s != "N/A" {
+                    cur_speed = Some(s.to_string());
+                }
+            } else if let Some(us_s) = trimmed.strip_prefix("out_time_us=") {
+                if let Ok(us) = us_s.trim().parse::<u64>() {
+                    let secs = (us as f64) / 1_000_000.0;
+                    let ratio = (secs / duration_sec).clamp(0.0, 1.0);
+                    let pct = (pct_start + ratio * pct_span).min(99.0);
+                    if (pct - last_pct).abs() >= 0.8 {
+                        last_pct = pct;
+                        emit(make_event(
+                            req_id,
+                            "running",
+                            Some(pct),
+                            Some(&format!("{stage_label} ({:.0}%)", ratio * 100.0)),
+                            cur_speed.clone(),
+                            None,
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    let err_tail = err_fut.await.unwrap_or_default();
+
+    if CANCELLED_ENCODER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(req_id)
+    {
+        return Err("Cancelled by user.".into());
+    }
+
+    if !status.success() {
+        return Err(if err_tail.is_empty() {
+            "FFmpeg encoding failed.".into()
+        } else {
+            err_tail
+        });
+    }
+
+    Ok(())
+}
+
 async fn run_encoder_inner<F>(
     req: &EncoderRequest,
     settings: &AppSettings,
@@ -289,190 +453,266 @@ where
         "setsar=1,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p".to_string()
     };
 
-    let mut args: Vec<String> = vec![
-        "-y".into(),
-        "-v".into(),
-        "error".into(),
-        "-nostats".into(),
-        "-progress".into(),
-        "pipe:1".into(),
-        "-i".into(),
-        req.input_path.clone(),
-        "-map".into(),
-        "0:v:0".into(),
-    ];
-
-    if has_audio {
-        args.extend(["-map".into(), "0:a:0?".into()]);
-    }
-
-    args.extend([
-        "-map_metadata".into(),
-        "0".into(),
-        "-vf".into(),
-        vf,
-        "-fps_mode".into(),
-        "passthrough".into(),
-        "-c:v".into(),
-        "libx264".into(),
-        "-preset".into(),
-        "medium".into(),
-        "-profile:v".into(),
-        "high".into(),
-        "-level:v".into(),
-        "5.2".into(),
-        "-pix_fmt".into(),
-        "yuv420p".into(),
-        "-x264-params".into(),
-        "keyint=30:min-keyint=15:ref=1:bframes=2:b-pyramid=none:vbv-bufsize=300000:vbv-maxrate=300000"
-            .into(),
-        "-colorspace".into(),
-        "bt709".into(),
-        "-color_primaries".into(),
-        "bt709".into(),
-        "-color_trc".into(),
-        "bt709".into(),
-        "-color_range".into(),
-        "tv".into(),
-        "-chroma_sample_location".into(),
-        "left".into(),
-    ]);
-
-    if req.rate_mode == "bitrate" {
-        let kbps = if req.bitrate_kbps > 0 {
+    let is_bitrate_mode = req.rate_mode == "bitrate";
+    let target_kbps = if is_bitrate_mode {
+        let k = if req.bitrate_kbps > 0 {
             req.bitrate_kbps
         } else {
             (req.bitrate_mbps * 1000.0).round() as u32
-        }
-        .clamp(250, 300_000);
-        args.extend(["-b:v".into(), format!("{kbps}k")]);
+        };
+        Some(k.clamp(250, 300_000))
     } else {
-        let crf = req.crf.clamp(0, 40);
-        args.extend(["-crf".into(), crf.to_string()]);
-    }
+        None
+    };
 
-    if has_audio {
-        if copy_audio {
-            args.extend(["-c:a".into(), "copy".into()]);
-        } else {
+    let crf_str = format_crf(req.crf);
+    let is_lossless = !is_bitrate_mode && crf_str == "0";
+    let x264_params = build_x264_params(is_lossless, target_kbps, req.vbv_maxrate_kbps);
+
+    let push_video_core = |args: &mut Vec<String>| {
+        args.extend([
+            "-vf".into(),
+            vf.clone(),
+            "-fps_mode".into(),
+            "passthrough".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "medium".into(),
+        ]);
+        if !is_lossless {
             args.extend([
-                "-c:a".into(),
-                "aac".into(),
-                "-b:a".into(),
-                "320k".into(),
-                "-ar".into(),
-                "48000".into(),
-                "-ac".into(),
-                "2".into(),
+                "-profile:v".into(),
+                "high".into(),
+                "-level:v".into(),
+                "5.2".into(),
             ]);
         }
-    }
+        args.extend([
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-x264-params".into(),
+            x264_params.clone(),
+            "-colorspace".into(),
+            "bt709".into(),
+            "-color_primaries".into(),
+            "bt709".into(),
+            "-color_trc".into(),
+            "bt709".into(),
+            "-color_range".into(),
+            "tv".into(),
+            "-chroma_sample_location".into(),
+            "left".into(),
+        ]);
+    };
 
-    args.extend(["-movflags".into(), "+faststart".into(), out_str.clone()]);
+    if let Some(kbps) = target_kbps {
+        if req.multi_pass {
+            let safe_id: String = req
+                .id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .collect();
+            let pass_dir = std::env::temp_dir().join(format!("requiem_x264_{safe_id}"));
+            std::fs::create_dir_all(&pass_dir).map_err(|e| e.to_string())?;
+            let _pass_guard = PassDirGuard(pass_dir.clone());
+            let pass_prefix = pass_dir.join("x264_2pass").to_string_lossy().to_string();
 
-    emit(make_event(
-        &req.id,
-        "running",
-        Some(5.0),
-        Some(&format!("Encoding {out_w}×{out_h}")),
-        None,
-        None,
-        None,
-    ));
+            let mut pass1_args: Vec<String> = vec![
+                "-y".into(),
+                "-v".into(),
+                "error".into(),
+                "-nostats".into(),
+                "-progress".into(),
+                "pipe:1".into(),
+                "-i".into(),
+                req.input_path.clone(),
+                "-map".into(),
+                "0:v:0".into(),
+            ];
+            push_video_core(&mut pass1_args);
+            pass1_args.extend([
+                "-b:v".into(),
+                format!("{kbps}k"),
+                "-pass".into(),
+                "1".into(),
+                "-passlogfile".into(),
+                pass_prefix.clone(),
+                "-fastfirstpass".into(),
+                if req.turbo_pass { "1".into() } else { "0".into() },
+                "-an".into(),
+                "-f".into(),
+                "mp4".into(),
+                "NUL".into(),
+            ]);
 
-    let mut cmd = Command::new(&ffmpeg);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.args(&args);
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
+            run_ffmpeg_pass(
+                &ffmpeg,
+                &pass1_args,
+                duration_sec,
+                5.0,
+                37.0,
+                &format!("Pass 1 · {out_w}×{out_h}"),
+                &req.id,
+                emit,
+            )
+            .await?;
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start FFmpeg encoder: {e}"))?;
-
-    if let Some(pid) = child.id() {
-        ACTIVE_ENCODER_PID
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(req.id.clone(), pid);
-    }
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let err_fut = tokio::spawn(async move {
-        let mut buf = String::new();
-        if let Some(e) = stderr {
-            let mut r = BufReader::new(e);
-            let mut line_buf = Vec::new();
-            while let Some(l) = read_lossy_line(&mut r, &mut line_buf).await {
-                if !l.trim().is_empty() {
-                    buf = l;
+            let mut pass2_args: Vec<String> = vec![
+                "-y".into(),
+                "-v".into(),
+                "error".into(),
+                "-nostats".into(),
+                "-progress".into(),
+                "pipe:1".into(),
+                "-i".into(),
+                req.input_path.clone(),
+                "-map".into(),
+                "0:v:0".into(),
+            ];
+            if has_audio {
+                pass2_args.extend(["-map".into(), "0:a:0?".into()]);
+            }
+            pass2_args.extend(["-map_metadata".into(), "0".into()]);
+            push_video_core(&mut pass2_args);
+            pass2_args.extend([
+                "-b:v".into(),
+                format!("{kbps}k"),
+                "-pass".into(),
+                "2".into(),
+                "-passlogfile".into(),
+                pass_prefix,
+            ]);
+            if has_audio {
+                if copy_audio {
+                    pass2_args.extend(["-c:a".into(), "copy".into()]);
+                } else {
+                    pass2_args.extend([
+                        "-c:a".into(),
+                        "aac".into(),
+                        "-b:a".into(),
+                        "320k".into(),
+                        "-ar".into(),
+                        "48000".into(),
+                        "-ac".into(),
+                        "2".into(),
+                    ]);
                 }
             }
-        }
-        buf
-    });
+            pass2_args.extend(["-movflags".into(), "+faststart".into(), out_str.clone()]);
 
-    if let Some(out) = stdout {
-        let mut r = BufReader::new(out);
-        let mut line_buf = Vec::new();
-        let mut cur_speed: Option<String> = None;
-        let mut last_pct: f64 = 5.0;
-        while let Some(line) = read_lossy_line(&mut r, &mut line_buf).await {
-            if CANCELLED_ENCODER
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&req.id)
-            {
-                let _ = cancel_encoder_job(&req.id).await;
-                return Err("Cancelled by user.".into());
-            }
-            let trimmed = line.trim();
-            if let Some(sp) = trimmed.strip_prefix("speed=") {
-                let s = sp.trim();
-                if !s.is_empty() && s != "N/A" {
-                    cur_speed = Some(s.to_string());
-                }
-            } else if let Some(us_s) = trimmed.strip_prefix("out_time_us=") {
-                if let Ok(us) = us_s.trim().parse::<u64>() {
-                    let secs = (us as f64) / 1_000_000.0;
-                    let ratio = (secs / duration_sec).clamp(0.0, 1.0);
-                    let pct = (5.0 + ratio * 94.0).min(99.0);
-                    if (pct - last_pct).abs() >= 0.8 {
-                        last_pct = pct;
-                        emit(make_event(
-                            &req.id,
-                            "running",
-                            Some(pct),
-                            Some(&format!("Encoding {out_w}×{out_h} ({:.0}%)", ratio * 100.0)),
-                            cur_speed.clone(),
-                            None,
-                            None,
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    let status = child.wait().await.map_err(|e| e.to_string())?;
-    let err_tail = err_fut.await.unwrap_or_default();
-
-    if CANCELLED_ENCODER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&req.id)
-    {
-        return Err("Cancelled by user.".into());
-    }
-
-    if !status.success() || !out_path.exists() {
-        return Err(if err_tail.is_empty() {
-            "FFmpeg encoding failed.".into()
+            run_ffmpeg_pass(
+                &ffmpeg,
+                &pass2_args,
+                duration_sec,
+                42.0,
+                57.0,
+                &format!("Pass 2 · {out_w}×{out_h}"),
+                &req.id,
+                emit,
+            )
+            .await?;
         } else {
-            err_tail
-        });
+            let mut abr_args: Vec<String> = vec![
+                "-y".into(),
+                "-v".into(),
+                "error".into(),
+                "-nostats".into(),
+                "-progress".into(),
+                "pipe:1".into(),
+                "-i".into(),
+                req.input_path.clone(),
+                "-map".into(),
+                "0:v:0".into(),
+            ];
+            if has_audio {
+                abr_args.extend(["-map".into(), "0:a:0?".into()]);
+            }
+            abr_args.extend(["-map_metadata".into(), "0".into()]);
+            push_video_core(&mut abr_args);
+            abr_args.extend(["-b:v".into(), format!("{kbps}k")]);
+            if has_audio {
+                if copy_audio {
+                    abr_args.extend(["-c:a".into(), "copy".into()]);
+                } else {
+                    abr_args.extend([
+                        "-c:a".into(),
+                        "aac".into(),
+                        "-b:a".into(),
+                        "320k".into(),
+                        "-ar".into(),
+                        "48000".into(),
+                        "-ac".into(),
+                        "2".into(),
+                    ]);
+                }
+            }
+            abr_args.extend(["-movflags".into(), "+faststart".into(), out_str.clone()]);
+
+            run_ffmpeg_pass(
+                &ffmpeg,
+                &abr_args,
+                duration_sec,
+                5.0,
+                94.0,
+                &format!("Encoding {out_w}×{out_h}"),
+                &req.id,
+                emit,
+            )
+            .await?;
+        }
+    } else {
+        let mut crf_args: Vec<String> = vec![
+            "-y".into(),
+            "-v".into(),
+            "error".into(),
+            "-nostats".into(),
+            "-progress".into(),
+            "pipe:1".into(),
+            "-i".into(),
+            req.input_path.clone(),
+            "-map".into(),
+            "0:v:0".into(),
+        ];
+        if has_audio {
+            crf_args.extend(["-map".into(), "0:a:0?".into()]);
+        }
+        crf_args.extend(["-map_metadata".into(), "0".into()]);
+        push_video_core(&mut crf_args);
+        crf_args.extend(["-crf".into(), crf_str]);
+        if has_audio {
+            if copy_audio {
+                crf_args.extend(["-c:a".into(), "copy".into()]);
+            } else {
+                crf_args.extend([
+                    "-c:a".into(),
+                    "aac".into(),
+                    "-b:a".into(),
+                    "320k".into(),
+                    "-ar".into(),
+                    "48000".into(),
+                    "-ac".into(),
+                    "2".into(),
+                ]);
+            }
+        }
+        crf_args.extend(["-movflags".into(), "+faststart".into(), out_str.clone()]);
+
+        run_ffmpeg_pass(
+            &ffmpeg,
+            &crf_args,
+            duration_sec,
+            5.0,
+            94.0,
+            &format!("Encoding {out_w}×{out_h}"),
+            &req.id,
+            emit,
+        )
+        .await?;
+    }
+
+    if !out_path.exists() {
+        return Err("FFmpeg encoding finished without producing an output file.".into());
     }
 
     let size_mb = std::fs::metadata(&out_path)
@@ -530,9 +770,13 @@ mod tests {
 
     #[test]
     fn encoder_clamps_rf_0_to_40_and_kbps_bounds() {
-        assert_eq!(0_u32.clamp(0, 40), 0);
-        assert_eq!(40_u32.clamp(0, 40), 40);
-        assert_eq!(55_u32.clamp(0, 40), 40);
+        assert_eq!(format_crf(0.0), "0");
+        assert_eq!(format_crf(13.5), "13.5");
+        assert_eq!(format_crf(15.0), "15");
+        assert_eq!(format_crf(55.0), "40");
+        assert_eq!(build_x264_params(true, None, 0), "keyint=30:min-keyint=15:ref=1:bframes=2:b-pyramid=none");
+        assert!(build_x264_params(false, Some(15000), 0).contains("vbv-maxrate=300000"));
+        assert!(build_x264_params(false, Some(15000), 25000).contains("vbv-maxrate=25000"));
         assert_eq!(9000_u32.clamp(250, 300_000), 9000);
         assert_eq!(100_u32.clamp(250, 300_000), 250);
     }

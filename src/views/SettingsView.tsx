@@ -10,7 +10,7 @@ import type {
   DownloadFormat,
   EncoderPreferences,
   EncoderRateMode,
-  EncoderResolutionPreset,
+  EncoderResolution,
   EngineStatus,
   GpuMode,
   PatcherHdrStrength,
@@ -145,27 +145,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
 
   const encPrefs = settings.uiPreferences.encoder;
-  const preset1080p: EncoderResolutionPreset = encPrefs.preset1080p ?? {
-    rateMode: 'crf',
-    crf: 12,
-    bitrateKbps: 9000,
-  };
-  const preset4k: EncoderResolutionPreset = encPrefs.preset4k ?? {
-    rateMode: 'crf',
-    crf: 19,
-    bitrateKbps: 25000,
-  };
+  const encRes: EncoderResolution = encPrefs.resolution === '4k' ? '4k' : '1080p';
+  const encRateMode: EncoderRateMode = encPrefs.rateMode === 'bitrate' ? 'bitrate' : 'crf';
+  const encCrf = Math.max(0, Math.min(40, Math.round((encPrefs.crf ?? 15) * 4) / 4));
+  const encKbps =
+    encPrefs.bitrateKbps && encPrefs.bitrateKbps > 0
+      ? encPrefs.bitrateKbps
+      : Math.round((encPrefs.bitrateMbps || 15) * 1000);
+  const encMultiPass = encPrefs.multiPass ?? true;
+  const encTurboPass = encPrefs.turboPass ?? true;
 
-  const [kbps1080Draft, setKbps1080Draft] = useState<string>(String(preset1080p.bitrateKbps || 9000));
-  const [kbps4kDraft, setKbps4kDraft] = useState<string>(String(preset4k.bitrateKbps || 25000));
-
-  useEffect(() => {
-    setKbps1080Draft(String(preset1080p.bitrateKbps || 9000));
-  }, [preset1080p.bitrateKbps]);
+  const [rfDraft, setRfDraft] = useState<string>(String(encCrf));
+  const [kbpsDraft, setKbpsDraft] = useState<string>(String(encKbps));
 
   useEffect(() => {
-    setKbps4kDraft(String(preset4k.bitrateKbps || 25000));
-  }, [preset4k.bitrateKbps]);
+    setRfDraft(String(encCrf));
+  }, [encCrf]);
+
+  useEffect(() => {
+    setKbpsDraft(String(encKbps));
+  }, [encKbps]);
 
   const dlPrefs = settings.uiPreferences.downloader;
   const svfiPrefs = settings.uiPreferences.svfi;
@@ -188,24 +187,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const updateEncoderPreset = (resKey: '1080p' | '4k', nextPreset: EncoderResolutionPreset) => {
-    const isMatch = (encPrefs.resolution || '1080p') === resKey;
-    const patch: Partial<EncoderPreferences> =
-      resKey === '1080p' ? { preset1080p: nextPreset } : { preset4k: nextPreset };
-    if (isMatch) {
-      patch.rateMode = nextPreset.rateMode;
-      patch.crf = nextPreset.crf;
-      patch.bitrateKbps = nextPreset.bitrateKbps;
-      patch.bitrateMbps = nextPreset.bitrateKbps / 1000;
-    }
+  const patchEncoder = (patch: Partial<EncoderPreferences>) => {
     onUpdateSettings({
       ...settings,
       uiPreferences: {
         ...settings.uiPreferences,
         encoder: {
           ...encPrefs,
-          preset1080p,
-          preset4k,
           ...patch,
         },
       },
@@ -295,123 +283,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     { key: 'separationDir', label: 'Vocal Remover Output Folder' },
   ];
 
-  const renderEncoderPresetBlock = (
-    resKey: '1080p' | '4k',
-    title: string,
-    preset: EncoderResolutionPreset,
-    draft: string,
-    setDraft: React.Dispatch<React.SetStateAction<string>>
-  ) => {
-    const safeCrf = Math.max(0, Math.min(40, Math.round(preset.crf)));
-    const parsedDraft = parseInt(draft.replace(/[^\d]/g, ''), 10);
-    const safeKbps =
-      Number.isFinite(parsedDraft) && parsedDraft >= 250
-        ? Math.min(300000, parsedDraft)
-        : Math.max(250, Math.min(300000, Math.round(preset.bitrateKbps || (resKey === '4k' ? 25000 : 9000))));
-
-    return (
-      <div
-        style={{
-          backgroundColor: 'var(--bg-rail)',
-          borderRadius: '10px',
-          padding: '12px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '10px',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-          <span style={{ fontSize: '13px', fontWeight: 600 }}>{title}</span>
-          <span className="mono" style={{ fontSize: '11px', color: 'var(--ink-secondary)' }}>
-            {preset.rateMode === 'bitrate'
-              ? `${safeKbps} kbps (${(safeKbps / 1000).toFixed(1)} Mbps)`
-              : `RF ${safeCrf}`}
-          </span>
-        </div>
-
-        <SegmentedControl
-          options={RATE_MODE_OPTIONS}
-          value={preset.rateMode === 'bitrate' ? 'bitrate' : 'crf'}
-          onChange={(rateMode) =>
-            updateEncoderPreset(resKey, {
-              ...preset,
-              rateMode,
-            })
-          }
-          variant="subtle"
-        />
-
-        {preset.rateMode === 'bitrate' ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <input
-              type="text"
-              inputMode="numeric"
-              value={draft}
-              onChange={(e) => {
-                const cleaned = e.target.value.replace(/[^\d]/g, '');
-                setDraft(cleaned);
-                const val = parseInt(cleaned, 10);
-                if (Number.isFinite(val) && val >= 250) {
-                  updateEncoderPreset(resKey, {
-                    ...preset,
-                    bitrateKbps: Math.min(300000, val),
-                  });
-                }
-              }}
-              onBlur={() => {
-                setDraft(String(safeKbps));
-                updateEncoderPreset(resKey, {
-                  ...preset,
-                  bitrateKbps: safeKbps,
-                });
-              }}
-              placeholder={resKey === '4k' ? '25000' : '9000'}
-              className="rq-input mono"
-              style={{ flex: 1, height: '34px' }}
-            />
-            <span className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-secondary)', flexShrink: 0 }}>
-              kbps
-            </span>
-          </div>
-        ) : (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <input
-              type="range"
-              min={0}
-              max={40}
-              step={1}
-              value={safeCrf}
-              onChange={(e) =>
-                updateEncoderPreset(resKey, {
-                  ...preset,
-                  crf: Number(e.target.value),
-                })
-              }
-              aria-label={`${title} Constant Quality RF`}
-              className="rq-slider"
-              style={{ flex: 1 }}
-            />
-            <input
-              type="number"
-              min={0}
-              max={40}
-              value={safeCrf}
-              onChange={(e) => {
-                const val = Number(e.target.value);
-                if (Number.isFinite(val)) {
-                  updateEncoderPreset(resKey, {
-                    ...preset,
-                    crf: Math.max(0, Math.min(40, Math.round(val))),
-                  });
-                }
-              }}
-              className="rq-input mono"
-              style={{ width: '64px', height: '34px', textAlign: 'right' }}
-            />
-          </div>
-        )}
-      </div>
-    );
+  const safeKbpsFromDraft = () => {
+    const val = parseInt(kbpsDraft.replace(/[^\d]/g, ''), 10);
+    return Number.isFinite(val) && val >= 250 ? Math.min(300000, val) : Math.max(250, Math.min(300000, encKbps));
   };
 
   return (
@@ -434,25 +308,135 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </button>
       </div>
 
-      {/* Section 1: Encoder Resolution Bitrate / RF Presets */}
+      {/* Section 1: Unified Encoder Defaults */}
       <section className="rq-card rq-stagger-1" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
         <div className="rq-card-title" style={{ marginBottom: 0 }}>
-          <span>Encoder Resolution Presets</span>
+          <span>Encoder Defaults</span>
           <span style={{ fontSize: '11px', color: 'var(--ink-muted)', textTransform: 'none', letterSpacing: 0 }}>
-            Applied automatically when switching 1080p / 4K
+            Shared across 1080p & 4K outputs
           </span>
         </div>
 
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
-            gap: '12px',
-          }}
-        >
-          {renderEncoderPresetBlock('1080p', '1080p Default', preset1080p, kbps1080Draft, setKbps1080Draft)}
-          {renderEncoderPresetBlock('4k', '4K Default', preset4k, kbps4kDraft, setKbps4kDraft)}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '12px' }}>
+          <div>
+            <div style={{ fontSize: '12px', color: 'var(--ink-secondary)', marginBottom: '6px' }}>
+              Output Dimensions
+            </div>
+            <SegmentedControl
+              options={[
+                { value: '1080p' as EncoderResolution, label: '1080p' },
+                { value: '4k' as EncoderResolution, label: '4K' },
+              ]}
+              value={encRes}
+              onChange={(resolution) => patchEncoder({ resolution })}
+              variant="subtle"
+            />
+          </div>
+
+          <div>
+            <div style={{ fontSize: '12px', color: 'var(--ink-secondary)', marginBottom: '6px' }}>
+              Rate Control
+            </div>
+            <SegmentedControl
+              options={RATE_MODE_OPTIONS}
+              value={encRateMode}
+              onChange={(rateMode) => patchEncoder({ rateMode })}
+              variant="subtle"
+            />
+          </div>
         </div>
+
+        {encRateMode === 'bitrate' ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={kbpsDraft}
+                onChange={(e) => {
+                  const cleaned = e.target.value.replace(/[^\d]/g, '');
+                  setKbpsDraft(cleaned);
+                  const val = parseInt(cleaned, 10);
+                  if (Number.isFinite(val) && val >= 250) {
+                    const clamped = Math.min(300000, val);
+                    patchEncoder({ bitrateKbps: clamped, bitrateMbps: clamped / 1000 });
+                  }
+                }}
+                onBlur={() => {
+                  const safe = safeKbpsFromDraft();
+                  setKbpsDraft(String(safe));
+                  patchEncoder({ bitrateKbps: safe, bitrateMbps: safe / 1000 });
+                }}
+                placeholder="15000"
+                className="rq-input mono"
+                style={{ flex: 1, height: '34px' }}
+              />
+              <span className="mono" style={{ fontSize: '11.5px', color: 'var(--ink-secondary)', flexShrink: 0 }}>
+                kbps
+              </span>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '8px' }}>
+              <button
+                type="button"
+                className={`rq-option-pill ${encMultiPass ? 'on' : ''}`}
+                onClick={() => patchEncoder({ multiPass: !encMultiPass })}
+              >
+                <span>Multi-Pass (2-Pass)</span>
+                <span className={`rq-status-dot ${encMultiPass ? 'ready' : 'idle'}`} />
+              </button>
+              <button
+                type="button"
+                className={`rq-option-pill ${encMultiPass && encTurboPass ? 'on' : ''}`}
+                disabled={!encMultiPass}
+                style={{ opacity: encMultiPass ? 1 : 0.45 }}
+                onClick={() => patchEncoder({ turboPass: !encTurboPass })}
+              >
+                <span>Turbo First Pass</span>
+                <span className={`rq-status-dot ${encMultiPass && encTurboPass ? 'ready' : 'idle'}`} />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <input
+              type="range"
+              min={0}
+              max={40}
+              step={0.5}
+              value={40 - encCrf}
+              onChange={(e) => {
+                const nextCrf = Math.round((40 - Number(e.target.value)) * 4) / 4;
+                setRfDraft(String(nextCrf));
+                patchEncoder({ crf: nextCrf });
+              }}
+              aria-label="Default Constant Quality RF"
+              className="rq-slider"
+              style={{ flex: 1 }}
+            />
+            <input
+              type="number"
+              min={0}
+              max={40}
+              step={0.5}
+              value={rfDraft}
+              onChange={(e) => {
+                setRfDraft(e.target.value);
+                const val = Number(e.target.value);
+                if (e.target.value.trim() !== '' && Number.isFinite(val) && val >= 0 && val <= 40) {
+                  patchEncoder({ crf: Math.round(val * 4) / 4 });
+                }
+              }}
+              onBlur={() => {
+                const val = Number(rfDraft);
+                const clamped = Number.isFinite(val) ? Math.max(0, Math.min(40, Math.round(val * 4) / 4)) : encCrf;
+                setRfDraft(String(clamped));
+                patchEncoder({ crf: clamped });
+              }}
+              className="rq-input mono"
+              style={{ width: '72px', height: '34px', textAlign: 'right' }}
+            />
+          </div>
+        )}
       </section>
 
       {/* Section 2: Downloader Defaults */}

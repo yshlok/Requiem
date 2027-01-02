@@ -203,10 +203,10 @@ mod tests {
         assert_eq!(parsed.ui_preferences.svfi.factor, 8);
         assert_eq!(parsed.ui_preferences.svfi.model, "rife-v4.26");
         assert!(!parsed.ui_preferences.svfi.detail_enhance);
-        assert_eq!(parsed.ui_preferences.encoder.preset_1080p.crf, 12);
-        assert_eq!(parsed.ui_preferences.encoder.preset_1080p.bitrate_kbps, 9000);
-        assert_eq!(parsed.ui_preferences.encoder.preset_4k.crf, 19);
-        assert_eq!(parsed.ui_preferences.encoder.preset_4k.bitrate_kbps, 25000);
+        assert_eq!(parsed.ui_preferences.encoder.crf, 15.0);
+        assert!(parsed.ui_preferences.encoder.multi_pass);
+        assert!(parsed.ui_preferences.encoder.turbo_pass);
+        assert_eq!(parsed.ui_preferences.encoder.vbv_maxrate_kbps, 0);
         assert_eq!(parsed.ui_preferences.downloader.default_video_format, "mp4");
         assert_eq!(parsed.ui_preferences.downloader.default_audio_format, "wav");
     }

@@ -422,7 +422,11 @@ export const App: React.FC = () => {
   }, [enqueueJob]);
 
   const handleStartEncoder = useCallback((req: EncoderRequest, title: string) => {
-    const rateTxt = req.rateMode === 'bitrate' ? `${req.bitrateMbps} Mbps` : `RF ${req.crf}`;
+    const kbpsVal = req.bitrateKbps || Math.round((req.bitrateMbps || 15) * 1000);
+    const rateTxt =
+      req.rateMode === 'bitrate'
+        ? `${kbpsVal} kbps${req.multiPass !== false ? ' · 2-Pass' : ''}`
+        : `RF ${Number(req.crf.toFixed(2))}`;
     enqueueJob({
       id: req.id,
       kind: 'encoder',

@@ -124,6 +124,9 @@ export interface EncoderPreferences {
   crf: number;
   bitrateMbps: number;
   bitrateKbps?: number;
+  multiPass?: boolean;
+  turboPass?: boolean;
+  vbvMaxrateKbps?: number;
   preset1080p?: EncoderResolutionPreset;
   preset4k?: EncoderResolutionPreset;
 }
@@ -447,6 +450,9 @@ export interface EncoderRequest {
   crf: number;
   bitrateMbps: number;
   bitrateKbps?: number;
+  multiPass?: boolean;
+  turboPass?: boolean;
+  vbvMaxrateKbps?: number;
   outputDir?: string;
 }
 

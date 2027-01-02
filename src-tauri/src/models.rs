@@ -298,7 +298,7 @@ impl Default for PatcherPreferences {
 #[serde(rename_all = "camelCase", default)]
 pub struct EncoderResolutionPreset {
     pub rate_mode: String,
-    pub crf: u32,
+    pub crf: f64,
     pub bitrate_kbps: u32,
 }
 
@@ -306,7 +306,7 @@ impl Default for EncoderResolutionPreset {
     fn default() -> Self {
         Self {
             rate_mode: "crf".into(),
-            crf: 12,
+            crf: 15.0,
             bitrate_kbps: 9000,
         }
     }
@@ -318,9 +318,15 @@ pub struct EncoderPreferences {
     pub preset: String,
     pub resolution: String,
     pub rate_mode: String,
-    pub crf: u32,
+    pub crf: f64,
     pub bitrate_mbps: f64,
     pub bitrate_kbps: u32,
+    #[serde(default = "default_true")]
+    pub multi_pass: bool,
+    #[serde(default = "default_true")]
+    pub turbo_pass: bool,
+    #[serde(default)]
+    pub vbv_maxrate_kbps: u32,
     pub preset_1080p: EncoderResolutionPreset,
     pub preset_4k: EncoderResolutionPreset,
 }
@@ -331,18 +337,21 @@ impl Default for EncoderPreferences {
             preset: String::new(),
             resolution: "1080p".into(),
             rate_mode: "crf".into(),
-            crf: 12,
-            bitrate_mbps: 9.0,
-            bitrate_kbps: 9000,
+            crf: 15.0,
+            bitrate_mbps: 15.0,
+            bitrate_kbps: 15000,
+            multi_pass: true,
+            turbo_pass: true,
+            vbv_maxrate_kbps: 0,
             preset_1080p: EncoderResolutionPreset {
                 rate_mode: "crf".into(),
-                crf: 12,
-                bitrate_kbps: 9000,
+                crf: 15.0,
+                bitrate_kbps: 15000,
             },
             preset_4k: EncoderResolutionPreset {
                 rate_mode: "crf".into(),
-                crf: 19,
-                bitrate_kbps: 25000,
+                crf: 15.0,
+                bitrate_kbps: 15000,
             },
         }
     }
@@ -551,11 +560,17 @@ pub struct EncoderRequest {
     pub preset: String,
     pub resolution: String,
     pub rate_mode: String,
-    pub crf: u32,
+    pub crf: f64,
     #[serde(default)]
     pub bitrate_mbps: f64,
     #[serde(default)]
     pub bitrate_kbps: u32,
+    #[serde(default = "default_true")]
+    pub multi_pass: bool,
+    #[serde(default = "default_true")]
+    pub turbo_pass: bool,
+    #[serde(default)]
+    pub vbv_maxrate_kbps: u32,
     pub output_dir: Option<String>,
 }
 
